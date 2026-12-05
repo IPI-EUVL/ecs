@@ -1,13 +1,17 @@
 import queue
+import threading
 import time
 import uuid
 import traceback
 import segment_bytes
 import mt_events
+from dataclasses import dataclass
+from typing import Callable, Literal
 
 from ipi_ecs.core import tcp
 from ipi_ecs.core import daemon
 from ipi_ecs.core import transactions
+from ipi_ecs.core.completion import Completion
 
 from ipi_ecs.dds.subsystem import SubsystemInfo, KVDescriptor, EventDescriptor, StatusItem, SubsystemStatus
 from ipi_ecs.dds.types import PropertyTypeSpecifier, ByteTypeSpecifier
@@ -21,6 +25,16 @@ from ipi_ecs.dds.magics import *
 # pylint: disable=missing-function-docstring, missing-class-docstring, trailing-whitespace
 # pylint: disable=unbalanced-tuple-unpacking
 # pylint: disable=unused-private-member
+
+
+@dataclass(frozen=True)
+class DDSConnectionEpoch:
+    transition: Literal["ready", "lost", "reconnected"]
+    epoch: int
+    ready: bool
+    intentional: bool
+    observed_unix_ns: int
+    observed_monotonic_ns: int
 
 class _TransOpHandle:
     class _TransOpReturnHandle:
@@ -83,15 +97,35 @@ class _RegisteredSubsystemHandle:
     
     def add_remote_kv(self, t_uuid: uuid.UUID, desc: KVDescriptor):
         return self.__subsystem.add_remote_kv(t_uuid, desc)
+
+    def add_resource(self, name: bytes, policy=None):
+        return self.__subsystem.get_resources().add(name, policy)
+
+    def register_resources(self):
+        return self.__subsystem.get_resources().register()
+
+    def get_resource(self, target_uuid: uuid.UUID, name: bytes):
+        return self.__subsystem.get_resources().get(target_uuid, name)
+
+    def get_resource_desc(self, target_uuid: uuid.UUID, name: bytes):
+        completion = Completion()
+        self.get_resource(target_uuid, name).then(lambda resource: completion.call(resource.get_descriptor())).catch(completion.throw)
+        return completion.get_handle()
+
+    def get_resources(self, target_uuid: uuid.UUID):
+        return self.__subsystem.get_resources().describe(target_uuid)
+
+    def add_remote_resource(self, target_uuid: uuid.UUID, descriptor):
+        return self.__subsystem.get_resources().add_remote(target_uuid, descriptor)
     
-    def get_kv(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT):
-        return self.__subsystem.get_kv(target_uuid, key, ret)
+    def get_kv(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT, *, claims=None):
+        return self.__subsystem.get_kv(target_uuid, key, ret, claims=claims)
     
     def get_kv_desc(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT):
         return self.__subsystem.get_kv_desc(target_uuid, key, ret)
             
-    def set_kv(self, target_uuid : uuid.UUID, key : bytes, val: bytes, ret = KVP_RET_AWAIT):
-        return self.__subsystem.set_kv(target_uuid, key, val, ret)
+    def set_kv(self, target_uuid : uuid.UUID, key : bytes, val: bytes, ret = KVP_RET_AWAIT, *, claims=None):
+        return self.__subsystem.set_kv(target_uuid, key, val, ret, claims=claims)
     
     def get_subsystem(self, target_uuid : uuid.UUID, ret = KVP_RET_AWAIT):
         return self.__subsystem.get_subsystem(target_uuid, ret)
@@ -128,6 +162,9 @@ class _RemoteSubsystemHandle:
     
     def get_status(self):
         return self.__me.get_client().get_status(self.__info.get_uuid())
+
+    def get_resource(self, name: bytes):
+        return self.__me.get_resources().get(self.__info.get_uuid(), name)
     
     def get_kv(self, key : bytes):
         awaiter = mt_events.Awaiter()
@@ -229,8 +266,8 @@ class _InProgressEvent:
 
             self.__awaiter.throw(state=state, reason=reason)
 
+        self.__awaiter = Completion()
         self.__call_transop.then(_state_change).catch(_transop_rej)
-        self.__awaiter = mt_events.Awaiter()
 
     def set_result(self, t_uuid: uuid.UUID, status = EVENT_PENDING, data = None, initial = False):
         if status == EVENT_OK:
@@ -332,6 +369,10 @@ class _EventHandler:
         def set_types(self, paramerer_type, return_type):
             self.__handler.set_types(paramerer_type, return_type)
             return self #Enable chaining
+
+        def set_resources(self, requirements):
+            self.__handler.set_resources(requirements)
+            return self
         
     class _IncomingEventHandle:
         def __init__(self, handler: "_EventHandler", e_uuid: uuid.UUID):
@@ -347,6 +388,9 @@ class _EventHandler:
         def feedback(self, reason):
             self.__handler.handle_feedback(self.__e_uuid, EVENT_IN_PROGRESS, reason)
 
+        def get_context(self):
+            return None
+
         
     def __init__(self, subsystem: "DDSClient._RegisteredSubsystem", name : bytes):
         self.__name = name
@@ -357,8 +401,12 @@ class _EventHandler:
 
         self.__handle = self._Handle(self)
         self.__on_call = None
+        self.__resources = ()
         
     def handle_call(self, sender: uuid.UUID, e_uuid: uuid.UUID, value: bytes):
+        if self.__resources:
+            self.handle_return(e_uuid, EVENT_REJ, b"Event requires resource claims.")
+            return
         v = None
         try:
             v = self.__p_type.parse(value)
@@ -394,6 +442,29 @@ class _EventHandler:
     def on_call(self, func):
         self.__on_call = func
 
+    def set_resources(self, requirements):
+        self.__subsystem.check_resource_configuration()
+        from ipi_ecs.dds.resources import ResourceRequirement
+        requirements = tuple(requirements)
+        if any(not isinstance(item, ResourceRequirement) for item in requirements):
+            raise TypeError("Expected ResourceRequirement objects.")
+        self.__resources = requirements
+
+    def get_resources(self):
+        return self.__resources
+
+    def handle_resource_call(self, sender, value, handle):
+        parsed = self.__p_type.parse(value)
+        return_type = self.__r_type
+
+        class TypedHandle:
+            def get_context(self): return handle.get_context()
+            def ret(self, result): handle.ret(return_type.encode(result))
+            def fail(self, reason): handle.fail(reason)
+            def feedback(self, reason): return handle.feedback(reason)
+
+        self.__on_call(sender, parsed, TypedHandle())
+
     def get_handle(self):
         return self.__handle
     
@@ -405,8 +476,8 @@ class _EventProvider:
         def __init__(self, handler : "_EventProvider"):
             self.__handler = handler
 
-        def call(self, value, target: list[uuid.UUID]):
-            return self.__handler.call(value, target)
+        def call(self, value, target: list[uuid.UUID], *, claims=None):
+            return self.__handler.call(value, target, claims=claims)
 
         def get_name(self):
             return self.__handler.get_name()
@@ -424,12 +495,16 @@ class _EventProvider:
 
         self.__handle = self._Handle(self)
 
-    def call(self, value, targets: list):
+    def call(self, value, targets: list, *, claims=None):
         v = None
         try:
             v = self.__p_type.encode(value)
         except ValueError as exc:
             raise ValueError("Parameter type is incompatible with provided value") from exc
+
+        if claims is not None:
+            from ipi_ecs.dds.resource_client import _ProtectedEvent
+            return _ProtectedEvent(self.__subsystem.get_resources(), self.__name, targets, v, self.__r_type, claims)
         
         t_bytes = []
 
@@ -472,6 +547,23 @@ class _KVHandlerBase:
     def get_type_descriptor(self, requester: uuid.UUID):
         pass
 
+    def set_resource_requirements(self, kind, requirements):
+        self._resource_subsystem.check_resource_configuration()
+        from ipi_ecs.dds.resources import ResourceRequirement
+        requirements = tuple(requirements)
+        if any(not isinstance(item, ResourceRequirement) for item in requirements):
+            raise TypeError("Expected ResourceRequirement objects.")
+        if kind == b"kv_read" and requirements:
+            desc = KVDescriptor.decode(self.get_type_descriptor(self._resource_subsystem.get_uuid()))
+            if desc.get_published():
+                raise ValueError("Protected reads require a non-published KV; use explicit reads with claims.")
+        if not hasattr(self, "_resource_requirements"):
+            self._resource_requirements = {}
+        self._resource_requirements[kind] = requirements
+
+    def get_resource_requirements(self, kind):
+        return getattr(self, "_resource_requirements", {}).get(kind, ())
+
 class _KVHandler(_KVHandlerBase):
     class _KVHandle:
         def __init__(self, handler : "_KVHandler"):
@@ -482,6 +574,17 @@ class _KVHandler(_KVHandlerBase):
 
         def on_set(self, func):
             self.__handler.on_set(func)
+
+        def on_set_request(self, func):
+            self.__handler.on_set_request(func)
+
+        def set_write_resources(self, requirements):
+            self.__handler.set_resource_requirements(b"kv_write", requirements)
+            return self
+
+        def set_read_resources(self, requirements):
+            self.__handler.set_resource_requirements(b"kv_read", requirements)
+            return self
 
         def get_key(self):
             return self.__handler.get_key()
@@ -495,6 +598,8 @@ class _KVHandler(_KVHandlerBase):
 
         self.__on_get = None
         self.__on_set= None
+        self.__on_set_request = None
+        self._resource_subsystem = subsystem
 
         self.__subsystem = subsystem
 
@@ -502,13 +607,17 @@ class _KVHandler(_KVHandlerBase):
 
         self.__handle = self._KVHandle(self)
 
-    def remote_set(self, requester: uuid.UUID, value: bytes):
+    def remote_set(self, requester: uuid.UUID, value: bytes, context=None):
+        if self.get_resource_requirements(b"kv_write") and context is None:
+            return (TRANSOP_STATE_REJ, b"KV write requires resource claims.")
         if self.__on_set is None:
             return (TRANSOP_STATE_REJ, E_WRITEONLY)
         
         return self.__on_set(self.__handle, requester, self.__p_type.parse(value))
         
-    def remote_get(self, requester: uuid.UUID):
+    def remote_get(self, requester: uuid.UUID, context=None):
+        if self.get_resource_requirements(b"kv_read") and context is None:
+            return (TRANSOP_STATE_REJ, b"KV read requires resource claims.")
         if self.__on_get is None:
             return (TRANSOP_STATE_REJ, E_READONLY)
         
@@ -532,13 +641,29 @@ class _KVHandler(_KVHandlerBase):
 
     def on_set(self, func):
         self.__on_set = func
+
+    def on_set_request(self, func):
+        self.__on_set_request = func
+
+    def has_deferred_setter(self):
+        return self.__on_set_request is not None
+
+    def dispatch_resource_set(self, requester, value, handle):
+        if self.__on_set_request is None:
+            state, result = self.remote_set(requester, value, handle.get_context())
+            if state == TRANSOP_STATE_OK:
+                handle.ret(result)
+            else:
+                handle.fail(result)
+        else:
+            self.__on_set_request(requester, self.__p_type.parse(value), handle)
         self.__subsystem.invalidate()
 
     def get_handle(self):
         return self.__handle
     
     def get_type_descriptor(self, requester: uuid.UUID):
-        return KVDescriptor(self.__p_type, self.__key, False, self.__on_get is not None, self.__on_set is not None).encode()
+        return KVDescriptor(self.__p_type, self.__key, False, self.__on_get is not None, self.__on_set is not None or self.__on_set_request is not None).encode()
 
     
 class _LocalProperty(_KVHandlerBase):
@@ -560,10 +685,19 @@ class _LocalProperty(_KVHandlerBase):
 
         def on_new_data_received(self, func):
             self.__property.on_new_data_received(func)
+
+        def set_write_resources(self, requirements):
+            self.__property.set_resource_requirements(b"kv_write", requirements)
+            return self
+
+        def set_read_resources(self, requirements):
+            self.__property.set_resource_requirements(b"kv_read", requirements)
+            return self
         
 
         value = property(__read, __write, __del)
     def __init__(self, key : str, subsystem: "DDSClient._RegisteredSubsystem", write = True, read = True, send = False):
+        self._resource_subsystem = subsystem
         self.__key = key
         self.__writable = write
         self.__readable = read
@@ -581,7 +715,9 @@ class _LocalProperty(_KVHandlerBase):
 
         self.__value = None
 
-    def remote_set(self, requester: uuid.UUID, value : bytes):
+    def remote_set(self, requester: uuid.UUID, value : bytes, context=None):
+        if self.get_resource_requirements(b"kv_write") and context is None:
+            return (TRANSOP_STATE_REJ, b"KV write requires resource claims.")
         if not self.__writable:
             return (TRANSOP_STATE_REJ, E_READONLY)
         
@@ -596,7 +732,9 @@ class _LocalProperty(_KVHandlerBase):
         self.__value = value
         return (TRANSOP_STATE_OK, value)
 
-    def remote_get(self, requester: uuid.UUID):
+    def remote_get(self, requester: uuid.UUID, context=None):
+        if self.get_resource_requirements(b"kv_read") and context is None:
+            return (TRANSOP_STATE_REJ, b"KV read requires resource claims.")
         if not self.__readable:
             return (TRANSOP_STATE_REJ, E_WRITEONLY)
         
@@ -648,11 +786,14 @@ class _RemoteProperty:
         def __del(self):
             return
         
-        def try_set(self, value, ret_type = KVP_RET_AWAIT):
-            return self.__property.handle_set_value(value, ret_type)
+        def try_set(self, value, ret_type = KVP_RET_AWAIT, *, claims=None):
+            return self.__property.handle_set_value(value, ret_type, claims=claims)
+
+        def get_provider_uuid(self):
+            return self.__property.get_provider_uuid()
         
-        def try_get(self, ret_type = KVP_RET_AWAIT):
-            return self.__property.handle_try_read(ret_type)
+        def try_get(self, ret_type = KVP_RET_AWAIT, *, claims=None):
+            return self.__property.handle_try_read(ret_type, claims=claims)
         
         def set_type(self, p_type : PropertyTypeSpecifier):
             self.__property.set_type(p_type)
@@ -696,6 +837,9 @@ class _RemoteProperty:
         t = d.get_type()
 
         return _RemoteProperty(key, subsystem, remote, sub, r, w, t)
+
+    def get_provider_uuid(self):
+        return self.__remote
         
 
     def remote_set(self, value : bytes):
@@ -709,7 +853,7 @@ class _RemoteProperty:
         
         self.__value = value
     
-    def handle_set_value(self, value, ret_type = KVP_RET_AWAIT):
+    def handle_set_value(self, value, ret_type = KVP_RET_AWAIT, *, claims=None):
         if not self.__writable:
             raise ValueError("Property is read-only")
 
@@ -719,7 +863,7 @@ class _RemoteProperty:
         except ValueError as exc:
             raise ValueError("Property type is incompatible with provided value") from exc
         
-        return self.__subsystem.get_client().set_kv(self.__key, encoded, self.__remote, self.__subsystem.get_uuid(), ret_type)
+        return self.__subsystem.set_kv(self.__remote, self.__key, encoded, ret_type, claims=claims)
 
     def handle_get_value(self):
         if not self.__readable:
@@ -752,7 +896,15 @@ class _RemoteProperty:
         except ValueError as exc:
             raise ValueError("Received value type incompatible with declared value type!") from exc
         
-    def handle_try_read(self, ret_type = KVP_RET_AWAIT):
+    def handle_try_read(self, ret_type = KVP_RET_AWAIT, *, claims=None):
+        if claims is not None:
+            if ret_type != KVP_RET_AWAIT:
+                raise ValueError("Claim-bearing reads use callback completion.")
+            result = Completion()
+            self.__subsystem.get_kv(self.__remote, self.__key, claims=claims).then(
+                lambda value: result.call(self.__p_type.parse(value))
+            ).catch(result.throw)
+            return result.get_handle()
         if not self.__readable:
             raise ValueError("Property is write-only")
         
@@ -811,6 +963,7 @@ class DDSClient:
             self.__in_progress_events = dict()
             self.__incoming_events = dict()
             self.__active_status_items = dict()
+            self.__resources = None
 
             self.__logger = logger
 
@@ -858,14 +1011,91 @@ class DDSClient:
         
         def get_client(self):
             return self.__client
-        
-        def get_kv(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT):
+
+        def get_resources(self):
+            if self.__resources is None:
+                from ipi_ecs.dds.resource_client import _SubsystemResources
+                self.__resources = _SubsystemResources(self)
+            return self.__resources
+
+        def close_resources(self):
+            if self.__resources is not None:
+                self.__resources.close()
+
+        def observe_resource(self, status):
+            if self.__resources is not None:
+                self.__resources.observe(status)
+
+        def resource_feedback(self, operation_id, reason):
+            if self.__resources is not None:
+                self.__resources.feedback(operation_id, reason)
+
+        def check_resource_configuration(self):
+            if self.__resources is not None and self.__resources.registered:
+                raise ValueError("Configure resource requirements before registering the manifest.")
+
+        def get_resource_requirements(self):
+            requirements = {}
+            for key, handler in self.__kv_providers.items():
+                for kind in (b"kv_read", b"kv_write"):
+                    rules = handler.get_resource_requirements(kind)
+                    if rules:
+                        requirements[kind, key] = rules
+            for key, handler in self.__event_handlers.items():
+                if handler.get_resources():
+                    requirements[b"event", key] = handler.get_resources()
+            return requirements
+
+        def dispatch_resource_command(self, kind, wire, value, handle):
+            try:
+                endpoint, value = segment_bytes.decode(value)
+                if endpoint != wire.get_endpoint():
+                    raise ValueError("Resource command endpoint does not match its context.")
+                rules = self.get_resource_requirements().get((wire.get_kind(), endpoint), ())
+                for requirement in rules:
+                    if not any(c.get_name() == requirement.get_name() and c.get_mode() in requirement.get_modes()
+                               for c in wire.get_claims()):
+                        raise ValueError("Resource command does not satisfy the local endpoint requirements.")
+                requester = wire.get_requester_uuid()
+                if kind == b"event":
+                    handler = self.__event_handlers.get(endpoint)
+                    if handler is None:
+                        raise ValueError("Event handler was not found.")
+                    handler.handle_resource_call(requester, value, handle)
+                else:
+                    handler = self.__kv_providers.get(endpoint)
+                    if handler is None:
+                        raise ValueError("KV handler was not found.")
+                    if not (kind == b"kv_set" and isinstance(handler, _KVHandler)
+                            and handler.has_deferred_setter()):
+                        handle.get_context().begin()
+                    if kind == b"kv_set" and isinstance(handler, _KVHandler):
+                        handler.dispatch_resource_set(requester, value, handle)
+                    else:
+                        state, result = (handler.remote_set(requester, value, handle.get_context()) if kind == b"kv_set"
+                                         else handler.remote_get(requester, handle.get_context()))
+                        if state == TRANSOP_STATE_OK:
+                            handle.ret(result)
+                        else:
+                            handle.fail(result)
+            except Exception as exc:
+                handle.fail(str(exc).encode("utf-8"))
+
+        def get_kv(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT, *, claims=None):
+            if claims is not None:
+                if ret != KVP_RET_AWAIT:
+                    raise ValueError("Claim-bearing reads use callback completion.")
+                return self.get_resources().command(b"kv_get", target_uuid, key, b"", claims).after()
             return self.__client.get_kv(key, target_uuid, self.get_uuid(), ret)
             
         def get_kv_desc(self, target_uuid : uuid.UUID, key : bytes, ret = KVP_RET_AWAIT):
             return self.__client.get_kv_desc(key, target_uuid, self.get_uuid(), ret)
             
-        def set_kv(self, target_uuid : uuid.UUID, key : bytes, val: bytes, ret = KVP_RET_AWAIT):
+        def set_kv(self, target_uuid : uuid.UUID, key : bytes, val: bytes, ret = KVP_RET_AWAIT, *, claims=None):
+            if claims is not None:
+                if ret != KVP_RET_AWAIT:
+                    raise ValueError("Claim-bearing writes use callback completion.")
+                return self.get_resources().command(b"kv_set", target_uuid, key, val, claims).after()
             return self.__client.set_kv(key, val, target_uuid, self.get_uuid(), ret)
         
         def get_subsystem(self, target_uuid : uuid.UUID, ret = KVP_RET_AWAIT):
@@ -998,14 +1228,13 @@ class DDSClient:
         def reset_status_items(self):
             self.__active_status_items.clear()
 
-    def __init__(self, c_uuid : uuid.UUID, ip = "127.0.0.1", logger = None):
+    def __init__(self, c_uuid : uuid.UUID, ip = "127.0.0.1", logger = None, *, port=SERVER_PORT):
         self.__uuid = c_uuid
         self.__logger = logger
 
         self.__socket = tcp.TCPClientSocket()
-        self.__socket.connect((ip, SERVER_PORT))
+        self.__socket.connect((ip, port))
         #print("Connecting to: ", (ip, SERVER_PORT))
-        self.__socket.start()
 
         self.__registered = self.REG_STATE_NOT_REGISTERED
         self.__subsystem_handles = dict()
@@ -1027,19 +1256,105 @@ class DDSClient:
         self.__E_TRANSACT_DATA_AVAIL = self.__transactions.on_send_data().bind(self.__event_consumer)
         self.__E_NEW_TRANSACT = self.__transactions.on_receive_transaction().bind(self.__event_consumer)
 
-        self.__ready_awaiter = mt_events.Awaiter()
+        self.__ready_awaiter = Completion()
 
         self.__ready_event = mt_events.Event()
         self.__remote_subsystem_update_event = mt_events.Event()
+        self.__connection_epoch = 0
+        self.__last_connection_epoch: DDSConnectionEpoch | None = None
+        self.__connection_listeners: list[Callable[[DDSConnectionEpoch], None]] = []
+        self.__connection_listener_lock = threading.RLock()
 
         self.__handshake_received = False
 
         self.__daemon = daemon.Daemon()
         self.__daemon.add(self.__thread)
+        # Bind connection/receive events before the socket can connect. A fast
+        # loopback handshake otherwise races the initial listener registration.
+        self.__socket.start()
         self.__daemon.start()
 
     def when_ready(self):
         return self.__ready_awaiter.get_handle()
+
+    def is_ready(self) -> bool:
+        return self.__is_ready
+
+    def get_connection_epoch(self) -> DDSConnectionEpoch | None:
+        with self.__connection_listener_lock:
+            return self.__last_connection_epoch
+
+    def add_connection_epoch_listener(
+        self,
+        callback: Callable[[DDSConnectionEpoch], None],
+        *,
+        replay_current: bool = True,
+    ) -> Callable[[], None]:
+        if not callable(callback):
+            raise ValueError("DDS connection epoch listener must be callable.")
+        with self.__connection_listener_lock:
+            self.__connection_listeners.append(callback)
+            current = self.__last_connection_epoch if replay_current else None
+
+        if current is not None:
+            self.__call_connection_listener(callback, current)
+
+        def remove_listener() -> None:
+            with self.__connection_listener_lock:
+                if callback in self.__connection_listeners:
+                    self.__connection_listeners.remove(callback)
+
+        return remove_listener
+
+    def __call_connection_listener(
+        self,
+        callback: Callable[[DDSConnectionEpoch], None],
+        event: DDSConnectionEpoch,
+    ) -> None:
+        try:
+            callback(event)
+        except Exception as exc:
+            try:
+                self.__log(
+                    f"DDS connection epoch listener failed: {type(exc).__name__}: {exc}",
+                    level="ERROR",
+                )
+            except Exception:
+                pass
+
+    def __publish_connection_epoch(
+        self,
+        transition: Literal["ready", "lost", "reconnected"],
+        *,
+        intentional: bool,
+    ) -> None:
+        event = DDSConnectionEpoch(
+            transition=transition,
+            epoch=self.__connection_epoch,
+            ready=transition in ("ready", "reconnected"),
+            intentional=intentional,
+            observed_unix_ns=time.time_ns(),
+            observed_monotonic_ns=time.monotonic_ns(),
+        )
+        with self.__connection_listener_lock:
+            self.__last_connection_epoch = event
+            listeners = tuple(self.__connection_listeners)
+        try:
+            self.__log(
+                f"DDS connection {transition} for epoch {event.epoch}.",
+                level="INFO" if event.ready or event.intentional else "WARN",
+                event="dds_connection_epoch",
+                connection_transition=event.transition,
+                connection_epoch=event.epoch,
+                ready=event.ready,
+                intentional=event.intentional,
+                observed_unix_ns=event.observed_unix_ns,
+                observed_monotonic_ns=event.observed_monotonic_ns,
+            )
+        except Exception:
+            pass
+        for callback in listeners:
+            self.__call_connection_listener(callback, event)
 
     def __receive(self):
         #pylint: disable=unbalanced-tuple-unpacking
@@ -1062,6 +1377,17 @@ class DDSClient:
             try:
                 if d[0] == MAGIC_TRANSACT:
                     self.__transactions.received(d[1:])
+                elif d[0] == MAGIC_RESOURCE_UPDATE:
+                    from ipi_ecs.dds.resources import ResourceStatus
+                    status = ResourceStatus.decode(d[1:])
+                    for registered in tuple(self.__subsystem_handles.values()):
+                        registered.observe_resource(status)
+                elif d[0] == MAGIC_RESOURCE_FEEDBACK:
+                    from ipi_ecs.dds.resources import decode_segments
+                    requester, operation_id, reason = decode_segments(d[1:], 3)
+                    registered = self.__subsystem_handles.get(uuid.UUID(bytes=requester))
+                    if registered is not None:
+                        registered.resource_feedback(uuid.UUID(bytes=operation_id), reason)
                 elif d[0] == MAGIC_SUBSCRIBED_UPD:
                     s_uuid, key, val = segment_bytes.decode(d[1:])
 
@@ -1110,7 +1436,16 @@ class DDSClient:
         # pylint: disable=unbalanced-tuple-unpacking
         t = self.__transactions.get_incoming()
 
-        if t.get_data()[0] == TRANSACT_REQ_UUID:
+        if t.get_data()[0] == TRANSACT_RRESOURCE:
+            try:
+                kind, provider, context, value = segment_bytes.decode(t.get_data()[1:])
+                registered = self.__subsystem_handles.get(uuid.UUID(bytes=provider))
+                if registered is None:
+                    raise ValueError("Resource provider is not registered on this client.")
+                registered.get_resources().incoming(t, kind, context, value)
+            except Exception as exc:
+                t.ret(bytes([TRANSOP_STATE_REJ]) + str(exc).encode("utf-8"))
+        elif t.get_data()[0] == TRANSACT_REQ_UUID:
             t.ret(self.__uuid.bytes)
         
         elif t.get_data()[0] == TRANSACT_CONN_READY:
@@ -1234,8 +1569,14 @@ class DDSClient:
         self.__socket.put(bytes([MAGIC_HANDSHAKE_CLIENT]))
 
     def __disconnected(self):
+        was_ready = self.__is_ready
         self.__handshake_received = False
         self.__is_ready = False
+        if was_ready:
+            self.__publish_connection_epoch(
+                "lost",
+                intentional=self.__socket.is_shutdown(),
+            )
 
     def __thread(self, stop_flag : daemon.StopFlag):
         while stop_flag.run():
@@ -1277,6 +1618,8 @@ class DDSClient:
     def __ready(self):
         self.__ready_event.call()
         self.__is_ready = True
+        transition = "ready" if self.__connection_epoch == 0 else "reconnected"
+        self.__connection_epoch += 1
 
         for s in self.__subsystem_handles.values():
             s.invalidate()
@@ -1285,11 +1628,14 @@ class DDSClient:
         self.__refresh_subscriptions()
 
         self.__ready_awaiter.call()
+        self.__publish_connection_epoch(transition, intentional=False)
         
     def close(self):
         #print("Shutting down socket")
         self.__socket.shutdown()
-
+        self.__disconnected()
+        for subsystem in self.__subsystem_handles.values():
+            subsystem.close_resources()
         while not self.__socket.is_closed():
             time.sleep(0.1)
 
@@ -1324,7 +1670,7 @@ class DDSClient:
             self.__transactions.send_transaction(data).then(self.__on_transop_returned_handle, [ret_handle, unpack_value])
             return ret_handle.get_handle()
         elif await_type == KVP_RET_AWAIT:
-            ret_awaiter = mt_events.Awaiter()
+            ret_awaiter = Completion()
 
             if not self.__is_ready:
                 ret_awaiter.do_fail(state=TRANSOP_STATE_REJ, reason="Client not connected")
@@ -1334,10 +1680,12 @@ class DDSClient:
             return ret_awaiter.get_handle()
 
     def __on_transop_returned_await(self, awaiter : mt_events.Awaiter, unpack_value, handle : transactions.TransactionManager.OutgoingTransactionHandle):
+        if handle.get_state() in (handle.STATE_PENDING, handle.STATE_ACK):
+            return
         if handle.get_state() == transactions.TransactionManager.OutgoingTransactionHandle.STATE_NAK:
             self.__log("TRANSOP transaction has been NAK'd", level="ERROR")
             self.__log(f"Data of NAK'd transaction: {handle.get_data().hex()}", level="ERROR")
-            awaiter.call(state=TRANSOP_STATE_REJ, reason=None)
+            awaiter.throw(state=TRANSOP_STATE_REJ, reason="Transaction rejected by peer.")
             return
 
         s = TRANSOP_STATE_OK if handle.get_result()[0] == TRANSOP_STATE_OK else TRANSOP_STATE_REJ
@@ -1355,6 +1703,8 @@ class DDSClient:
         awaiter.call(value)
     
     def __on_transop_returned_handle(self, op_handle : "DDSClient.__TransOpHandle", unpack_value, handle : transactions.TransactionManager.OutgoingTransactionHandle):
+        if handle.get_state() in (handle.STATE_PENDING, handle.STATE_ACK):
+            return
         if handle.get_state() == transactions.TransactionManager.OutgoingTransactionHandle.STATE_NAK:
             self.__log("TRANSOP transaction has been NAK'd", level="ERROR")
             self.__log(f"Data of NAK'd transaction: {handle.get_data().hex()}", level="ERROR")
@@ -1371,6 +1721,10 @@ class DDSClient:
         op_handle.set_state(s)
         op_handle.set_reason(reason)
         op_handle.set_value(value)
+
+    def resource_request(self, requester, operation, fields=()):
+        payload = segment_bytes.encode([operation, requester.bytes, *fields])
+        return self.__transop(bytes([TRANSACT_RESOURCE]) + payload)
 
     def set_kv(self, key : str, val : bytes, t_uuid : uuid.UUID, s_uuid : uuid.UUID, ret_type = KVP_RET_AWAIT):
         return self.__transop(bytes([TRANSACT_SET_KV]) + segment_bytes.encode([t_uuid.bytes, s_uuid.bytes, key, val]), ret_type)

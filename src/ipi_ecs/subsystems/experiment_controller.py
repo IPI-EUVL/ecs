@@ -11,6 +11,7 @@ import json
 from dataclasses import replace
 
 from ipi_ecs.core import daemon
+from ipi_ecs.core.completion import Completion
 import ipi_ecs.dds.subsystem as subsystem
 import ipi_ecs.dds.client as client
 import ipi_ecs.dds.magics as magics
@@ -438,6 +439,14 @@ class ExperimentController:
     RUN_EVENT_RETRY_SECONDS = 5.0
     RUN_EVENT_RETRY_INTERVAL_SECONDS = 0.1
     MAX_RUN_EVENT_PAYLOAD_BYTES = 256 * 1024
+    RESOURCE_STOP_TIMEOUT_SECONDS = 30.0
+    LIFECYCLE_BLOCKERS_KIND = "lifecycle.blockers"
+    EVENT_STATE_NAMES = {
+        magics.EVENT_PENDING: "pending",
+        magics.EVENT_IN_PROGRESS: "in_progress",
+        magics.EVENT_OK: "ok",
+        magics.EVENT_REJ: "rejected",
+    }
 
     name = "ExperimentController"
     exp_type = "my_experiment"
@@ -504,6 +513,7 @@ class ExperimentController:
         self.__event_uuid = None
         self.__current_phase = self.RUN_STATE_STOPPED
         self.__lifecycle_stream = None
+        self.__last_lifecycle_blockers_fingerprint = None
         self.__expected_event_streams: dict[str, tuple[uuid.UUID, uuid.UUID]] = {}
         self.__pending_run_events: list[tuple[RunRecord, RunEvent]] = []
         self.__pending_run_events_lock = multiprocessing.Lock()
@@ -518,6 +528,13 @@ class ExperimentController:
         self.__require_subsystems = {
             # uuids.UUID_TARGET_CONTROLLER: "Target Controller",
         }
+        self.__required_resources = []
+        self.__resource_session = None
+        self.__resource_release = None
+        self.__resource_stop = None
+        self.__resource_stop_deadline = None
+        self.__resource_stop_request = None
+        self.__resource_cleanup_error = None
 
         self.__library = None
 
@@ -548,43 +565,81 @@ class ExperimentController:
     def __thread(self, stop_flag: daemon.StopFlag):
         while stop_flag.run() and self.__run:
             self.__retry_pending_run_event()
+            self.__check_resource_cleanup()
+            if self.__can_start_event_handle is not None:
+                self.__record_lifecycle_blockers(
+                    self.__can_start_event_handle,
+                    final=not self.__can_start_event_handle.is_in_progress(),
+                )
             if self.__can_start_event_handle is not None and not self.__can_start_event_handle.is_in_progress():
                 self.__on_can_start_returned()
 
             if self.__has_timed_out(self.__can_start_event_handle, 30):
+                self.__record_lifecycle_blockers(
+                    self.__can_start_event_handle,
+                    final=True,
+                    timed_out=True,
+                )
                 self.__abort_run("Run start request timed out.")
                 self.__can_start_event_handle = None
-            
+
+            if self.__preinit_handle is not None:
+                self.__record_lifecycle_blockers(
+                    self.__preinit_handle,
+                    final=not self.__preinit_handle.is_in_progress(),
+                )
             if self.__preinit_handle is not None and not self.__preinit_handle.is_in_progress():
                 self.__on_preinit_returned()
 
             if self.__has_timed_out(self.__preinit_handle, 30):
+                self.__record_lifecycle_blockers(
+                    self.__preinit_handle,
+                    final=True,
+                    timed_out=True,
+                )
                 self.__abort_run("Preinit request timed out.")
                 self.__preinit_handle = None
 
+            if self.__init_handle is not None:
+                self.__record_lifecycle_blockers(
+                    self.__init_handle,
+                    final=not self.__init_handle.is_in_progress(),
+                )
             if self.__init_handle is not None and not self.__init_handle.is_in_progress():
                 self.__on_init_returned()
 
             if self.__has_timed_out(self.__init_handle, 30):
+                self.__record_lifecycle_blockers(
+                    self.__init_handle,
+                    final=True,
+                    timed_out=True,
+                )
                 self.__abort_run("Init request timed out.")
                 self.__init_handle = None
 
+            if self.__stop_handle is not None:
+                self.__record_lifecycle_blockers(
+                    self.__stop_handle,
+                    final=not self.__stop_handle.is_in_progress(),
+                )
             if self.__stop_handle is not None and not self.__stop_handle.is_in_progress():
                 self.__on_stop_returned()
 
             if self.__has_timed_out(self.__stop_handle, 30):
+                self.__record_lifecycle_blockers(
+                    self.__stop_handle,
+                    final=True,
+                    timed_out=True,
+                )
                 self.__set_run_phase(
                     self.RUN_STATE_STOPPED,
                     outcome="ABORTED",
                     reason="Stop run request timed out.",
                 )
+                self.__defer_stop_reply(False, b"Stop run request timed out.")
                 self.__finalize_run("ABORTED", "Stop run request timed out.")
                 self.__run_record = None
                 self.__stop_handle = None
-
-                if self.__stop_request_handle is not None:
-                    self.__stop_request_handle.fail(b"Stop run request timed out.")
-                    self.__stop_request_handle = None
 
             self.__update_state()
 
@@ -592,12 +647,21 @@ class ExperimentController:
 
     def __check_thread(self, stop_flag: daemon.StopFlag):
         while stop_flag.run() and self.__run:
-            if self.__current_run is not None and self.__start_run_handle is None and self.__stop_handle is None:
-                should_continue, reason = self.__should_continue()
-                if not should_continue:
-                    self.__abort_run(reason)
+            self.__check_active_run()
             self.__check_automation_owner()
             time.sleep(1)
+
+    def __check_active_run(self):
+        run = self.__current_run
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if run is None or self.__current_phase != self.RUN_STATE_RUNNING or self.__stop_handle is not None:
+            return
+        should_continue, reason = self.__should_continue()
+        # State polling can wait for DDS while another thread stops this run.
+        if (not should_continue and self.__current_run is run
+                and getattr(self, "_ExperimentController__resource_session", None) is session
+                and self.__current_phase == self.RUN_STATE_RUNNING and self.__stop_handle is None):
+            self.__abort_run(reason)
 
     def __publish_automation_lease(self):
         if self.__automation_lease_kv is not None:
@@ -697,8 +761,102 @@ class ExperimentController:
 
     def __required_subsystem_name(self, s_uuid: uuid.UUID) -> str:
         return self.__require_subsystems.get(s_uuid, str(s_uuid))
+
+    def __subsystem_name(self, s_uuid: uuid.UUID) -> str:
+        required_name = self.__require_subsystems.get(s_uuid)
+        if required_name is not None:
+            return required_name
+        if self.__subsystem is not None:
+            try:
+                for handle, _state in self.__subsystem.get_all():
+                    info = handle.get_info()
+                    if info.get_uuid() == s_uuid:
+                        return info.get_name()
+            except Exception:
+                pass
+        return str(s_uuid)
+
+    @staticmethod
+    def __event_reason_text(reason) -> str | None:
+        if reason is None:
+            return None
+        if isinstance(reason, bytes):
+            return reason.decode("utf-8", errors="replace")
+        return str(reason)
+
+    def __record_lifecycle_blockers(
+        self,
+        event_handle: client._InProgressEvent._Handle,
+        *,
+        final: bool,
+        timed_out: bool = False,
+    ) -> None:
+        if self.__lifecycle_stream is None or self.__run_record is None:
+            return
+        try:
+            states = event_handle.get_states()
+            event_state_code = event_handle.get_event_state()
+            subsystem_ids = sorted(
+                set(self.__require_subsystems) | set(states),
+                key=str,
+            )
+            snapshot = []
+            for subsystem_uuid in subsystem_ids:
+                response = states.get(subsystem_uuid)
+                state_code = None if response is None else response[0]
+                reason = None if response is None else response[1]
+                snapshot.append(
+                    {
+                        "subsystem_uuid": str(subsystem_uuid),
+                        "subsystem_name": self.__subsystem_name(subsystem_uuid),
+                        "required": subsystem_uuid in self.__require_subsystems,
+                        "responded": response is not None,
+                        "state": (
+                            "missing"
+                            if response is None
+                            else self.EVENT_STATE_NAMES.get(state_code, "unknown")
+                        ),
+                        "state_code": state_code if isinstance(state_code, int) else None,
+                        "reason": self.__event_reason_text(reason),
+                    }
+                )
+            payload = {
+                "phase": self.RUN_STATE_NAMES[self.__current_phase],
+                "phase_code": self.__current_phase,
+                "event_state": self.EVENT_STATE_NAMES.get(event_state_code, "unknown"),
+                "event_state_code": event_state_code if isinstance(event_state_code, int) else None,
+                "event_reason": self.__event_reason_text(event_handle.get_reason()),
+                "final": final,
+                "timed_out": timed_out,
+                "subsystems": snapshot,
+            }
+            fingerprint = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
+            if fingerprint == self.__last_lifecycle_blockers_fingerprint:
+                return
+            self.__last_lifecycle_blockers_fingerprint = fingerprint
+            timestamp_ns = time.time_ns()
+            event = self.__lifecycle_stream.event(
+                self.LIFECYCLE_BLOCKERS_KIND,
+                payload,
+                producer_unix_ns=timestamp_ns,
+                producer_monotonic_ns=time.monotonic_ns(),
+                ingest_unix_ns=timestamp_ns,
+            )
+            self.__persist_run_event(self.__run_record, event)
+        except Exception as exc:
+            try:
+                self.__log(
+                    f"Lifecycle blocker telemetry failed: {type(exc).__name__}: {exc}",
+                    level="ERROR",
+                    event="lifecycle_blocker_telemetry_failed",
+                )
+            except Exception:
+                pass
     
     def __should_continue(self):
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if session is not None and not session.is_active():
+            return False, "Experiment activity ownership was lost."
         s = self.__subsystem.get_all()
         for _handle, _state in s:
             if _handle.get_info().get_uuid() not in self.__require_subsystems:
@@ -815,6 +973,7 @@ class ExperimentController:
             "controller.lifecycle",
             self.uuid,
         )
+        self.__last_lifecycle_blockers_fingerprint = None
         timestamp_ns = time.time_ns()
         event = self.__lifecycle_stream.event(
             STREAM_START_KIND,
@@ -854,6 +1013,7 @@ class ExperimentController:
         if self.__current_phase == phase and phase != self.RUN_STATE_STOPPED:
             return
         self.__current_phase = phase
+        self.__last_lifecycle_blockers_fingerprint = None
         if self.__lifecycle_stream is None or self.__run_record is None:
             return
         timestamp_ns = time.time_ns()
@@ -923,13 +1083,18 @@ class ExperimentController:
 
         if self.__current_run is not None:
             self.__set_run_phase(self.RUN_STATE_STOPPED, outcome="ABORTED", reason=reason)
-            self.__stop_provider.call(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]), target=[])
+            self.__stop_aborted_run(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]))
         else:
-            self.__stop_provider.call(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), bytes(), reason.encode("utf-8")]), target=[])
+            self.__stop_aborted_run(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), bytes(), reason.encode("utf-8")]))
 
         if self.__run_record is not None:
             self.__finalize_run("ABORTED", reason)
             self.__run_record = None
+        else:
+            self.__current_run = None
+            self.__release_run_resources()
+        if getattr(self, "_ExperimentController__resource_session", None) is None:
+            self.__complete_stop_reply()
 
     def __on_start_run_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Start run event called by:", s_uuid, param)
@@ -983,8 +1148,17 @@ class ExperimentController:
         handle.ret((magics.OP_OK + b": " + message.encode("utf-8")))
 
     def __begin_start_run(self, handle: client._EventHandler._IncomingEventHandle, run_tags):
+        if self.__start_run_handle is not None:
+            handle.fail(b"Another run start request is already in progress.")
+            return
         self.__start_run_handle = handle
-        s, r = self.__try_start_run(run_tags)
+        try:
+            s, r = self.__try_start_run(run_tags)
+        except Exception as exc:
+            self.__start_run_handle = None
+            handle.fail(f"Could not prepare run: {exc}".encode("utf-8"))
+            self.__log(f"Could not prepare run: {exc}", level="ERROR")
+            return
         if s:
             handle.feedback(r)
         else:
@@ -996,6 +1170,10 @@ class ExperimentController:
         if self.__current_run is None:
             handle.fail(b"No run to stop!")
             return
+        if (self.__stop_handle is not None or self.__stop_request_handle is not None
+                or getattr(self, "_ExperimentController__resource_stop_request", None) is not None):
+            handle.fail(b"A stop request is already in progress.")
+            return
 
         self.__stop_request_handle = handle
         self.stop_run(param.decode("utf-8"))
@@ -1004,26 +1182,54 @@ class ExperimentController:
         if self.__preinit_handle is not None or self.__init_handle is not None or self.__stop_handle is not None or self.__current_run is not None:
             self.__logger.log("Cannot start new run while another is in progress!", level="WARN", l_type="EXP", subsystem=self.name)
             return False, b"Cannot start new run while another is in progress!"
+
+        if getattr(self, "_ExperimentController__resource_session", None) is not None:
+            reason = self.__resource_cleanup_error or b"Previous activity ownership is still being released."
+            return False, reason
+
+        if getattr(self, "_ExperimentController__required_resources", ()):
+            resource_providers = {provider for provider, _name in self.__required_resources}
+            if resource_providers != set(self.__require_subsystems):
+                return False, b"Each lifecycle participant must have a required resource."
+            from ipi_ecs.dds.resource_session import ResourceSession
+            from ipi_ecs.dds.resources import RESOURCE_ACTIVITY
+            self.__resource_session = ResourceSession(
+                self.__subsystem, self.__required_resources,
+                mode=RESOURCE_ACTIVITY, purpose=self.name,
+            )
+            self.__resource_release = None
+            self.__resource_stop = None
+            self.__resource_stop_deadline = None
+            self.__resource_cleanup_error = None
         
         self.__next_run_uuid = uuid.uuid4()
-        self.__create_run(run_tags)
+        try:
+            self.__create_run(run_tags)
+        except Exception:
+            self.__current_run = None
+            self.__release_run_resources()
+            raise
 
         self.__logger.log("Attempting to begin new run: " + str(self.__next_run_uuid) + "...", level="DEBUG", l_type="EXP", subsystem=self.name)
 
 
         b_s_data = self.__settings.encode().encode("utf-8")
         b_state_data = self.__current_run.encode().encode("utf-8")
-        e_h = self.__can_start_event_provider.call(segment_bytes.encode([b_s_data, b_state_data]), target=[])
+        e_h = self.__call_run_event(self.__can_start_event_provider, segment_bytes.encode([b_s_data, b_state_data]))
         self.__can_start_event_handle = e_h
+        self.__record_lifecycle_blockers(e_h, final=False)
 
         return True, magics.OP_OK
 
     def stop_run(self, reason: str):
         if self.__run_record is None or self.__current_run is None:
             return False, "No run to stop!"
+        if self.__stop_handle is not None:
+            return True, b"A stop request is already in progress."
         
-        if self.__preinit_handle is not None or self.__init_handle is not None:
+        if self.__can_start_event_handle is not None or self.__preinit_handle is not None or self.__init_handle is not None:
             print("Stopping run during preinit!")
+            self.__defer_stop_reply(True, b"Run cancelled; activity cleanup confirmed.")
             self.__abort_run(reason)
             return True, magics.OP_OK
         
@@ -1031,7 +1237,8 @@ class ExperimentController:
 
         self.__set_run_phase(self.RUN_STATE_STOPPING, reason=reason)
         self.__stop_reason = reason
-        self.__stop_handle = self.__stop_provider.call(segment_bytes.encode([self.RUN_OK.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]), target=[])
+        self.__stop_handle = self.__call_run_event(self.__stop_provider, segment_bytes.encode([self.RUN_OK.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]))
+        self.__record_lifecycle_blockers(self.__stop_handle, final=False)
 
     def __finalize_run(self, code: str, reason: str):
         record = self.__run_record
@@ -1056,6 +1263,7 @@ class ExperimentController:
                         subsystem=self.name,
                     )
             self.__current_run = None
+            self.__release_run_resources()
             return
         self.__data_thread_enqueue(record.write_end, state, code, reason)
 
@@ -1067,10 +1275,21 @@ class ExperimentController:
             self.__logger.log(f"Failed to set stop KV for run {str(state.get_uuid())[-8:]}: {e}", level="ERROR", l_type="EXP", subsystem=self.name)
 
         self.__current_run = None
+        self.__release_run_resources()
 
     def __on_stop_returned(self):
+        failed = [self.__required_subsystem_name(provider) for provider in self.__require_subsystems
+                  if self.__stop_handle.get_state(provider) != EVENT_OK]
+        if failed:
+            reason = "Stop was not confirmed by: " + ", ".join(failed)
+            self.__set_run_phase(self.RUN_STATE_STOPPED, outcome="ABORTED", reason=reason)
+            self.__defer_stop_reply(False, reason.encode("utf-8"))
+            self.__finalize_run("ABORTED", reason)
+            self.__stop_handle = None
+            return False, reason.encode("utf-8")
         self.__logger.log(f"Run {str(self.__current_run.get_uuid())[-8:]} stopped: " + self.__stop_reason, level="INFO", l_type="EXP", subsystem=self.name, run=self.__current_run.get_dict(), reason=self.__stop_reason, event="stop_run", exp_type=self.__current_run.get_type())
         self.__set_run_phase(self.RUN_STATE_STOPPED, outcome="STOPPED", reason=self.__stop_reason)
+        self.__defer_stop_reply(True, b"Run successfully stopped; activity cleanup confirmed.")
         self.__finalize_run("STOPPED", self.__stop_reason)
         self.__run_record = None
 
@@ -1078,11 +1297,28 @@ class ExperimentController:
 
         self.__stop_handle = None
 
-        if self.__stop_request_handle is not None:
-            self.__stop_request_handle.ret(b"Run successfully stopped.")
-            self.__stop_request_handle = None
-        
         return True, magics.OP_OK
+
+    def __defer_stop_reply(self, success, message):
+        request = self.__stop_request_handle
+        self.__stop_request_handle = None
+        if request is not None:
+            self.__resource_stop_request = (request, success, message)
+            if getattr(self, "_ExperimentController__resource_session", None) is None:
+                self.__complete_stop_reply()
+
+    def __complete_stop_reply(self, cleanup_error=None):
+        pending = getattr(self, "_ExperimentController__resource_stop_request", None)
+        if pending is None:
+            return
+        self.__resource_stop_request = None
+        request, success, message = pending
+        if cleanup_error is not None:
+            request.fail((b"" if success else message + b" ") + b"Activity cleanup failed: " + cleanup_error)
+        elif success:
+            request.ret(message)
+        else:
+            request.fail(message)
 
 
     def __on_can_start_returned(self):
@@ -1135,7 +1371,8 @@ class ExperimentController:
         self.__start_run_handle.feedback(b"Preinitiation started.")
         b_s_data = self.__settings.encode().encode("utf-8")
         b_state_data = self.__current_run.encode().encode("utf-8")
-        self.__preinit_handle = self.__preinit_provider.call(segment_bytes.encode([b_s_data, b_state_data]), target=[])
+        self.__preinit_handle = self.__call_run_event(self.__preinit_provider, segment_bytes.encode([b_s_data, b_state_data]))
+        self.__record_lifecycle_blockers(self.__preinit_handle, final=False)
 
     def __on_preinit_returned(self):
         if self.__preinit_handle.is_in_progress():
@@ -1186,7 +1423,8 @@ class ExperimentController:
         b_s_data = self.__settings.encode().encode("utf-8")
         b_state_data = self.__current_run.encode().encode("utf-8")
 
-        self.__init_handle = self.__init_provider.call(segment_bytes.encode([b_s_data, b_state_data]), target=[])
+        self.__init_handle = self.__call_run_event(self.__init_provider, segment_bytes.encode([b_s_data, b_state_data]))
+        self.__record_lifecycle_blockers(self.__init_handle, final=False)
 
     def __on_init_returned(self):
         if self.__init_handle.is_in_progress():
@@ -1319,6 +1557,9 @@ class ExperimentController:
             self.__on_release_automation_event
         )
         handle.add_event_handler(b"stop_" + self.exp_type.encode("utf-8")).on_called(self.__on_stop_run_event)
+        handle.add_event_handler(b"reconcile_" + self.exp_type.encode("utf-8") + b"_ownership").on_called(
+            self.__on_reconcile_ownership_event
+        )
         handle.add_event_handler(b"append_" + self.exp_type.encode("utf-8") + b"_run_event").on_called(
             self.__on_append_run_event
         )
@@ -1357,11 +1598,121 @@ class ExperimentController:
                 break
             
             time.sleep(0.1)
-        
+
         return rets
 
     def add_required_subsystem(self, s_uuid: uuid.UUID, name: str):
         self.__require_subsystems[s_uuid] = name
+
+    def add_required_resource(self, s_uuid: uuid.UUID, name: bytes):
+        """Opt into claimed, explicitly targeted lifecycle calls for this run.
+
+        Each participating subsystem must declare matching activity requirements
+        on its lifecycle handlers. Declare one resource for every participant.
+        """
+        if not isinstance(s_uuid, uuid.UUID) or not isinstance(name, bytes):
+            raise TypeError("Resource identity requires a subsystem UUID and byte name.")
+        if self.__current_run is not None:
+            raise ValueError("Declare required resources before starting a run.")
+        identity = s_uuid, name
+        if identity not in self.__required_resources:
+            self.__required_resources.append(identity)
+
+    def __call_run_event(self, provider, payload):
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if session is None:
+            return provider.call(payload, target=[])
+        return session.call(provider, payload, target=list(self.__require_subsystems))
+
+    def __stop_aborted_run(self, payload):
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if session is None:
+            self.__stop_provider.call(payload, target=[])
+        elif session.is_active():
+            self.__resource_stop_deadline = time.monotonic() + self.RESOURCE_STOP_TIMEOUT_SECONDS
+            self.__resource_stop = self.__call_run_event(self.__stop_provider, payload)
+        # During incomplete admission, releasing the scope rolls back only the
+        # participants actually claimed. Never broadcast an unclaimed stop.
+
+    def __check_resource_cleanup(self):
+        stopping = getattr(self, "_ExperimentController__resource_stop", None)
+        deadline = getattr(self, "_ExperimentController__resource_stop_deadline", None)
+        if stopping is None or deadline is None or time.monotonic() < deadline:
+            return
+        if stopping.is_in_progress():
+            self.__log("Aborted run stop timed out; revoking its claims and awaiting provider cleanup.", level="ERROR")
+            self.__resource_stop = None
+            self.__resource_stop_deadline = None
+            stopping.cancel(b"Aborted run stop timed out.")
+            self.__release_run_resources()
+
+    def __release_run_resources(self):
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if session is None or self.__resource_release is not None:
+            return
+        # Finalized records may trigger acquisition's existing spool release.
+        # Keep the ownership barrier until that cleanup actually acknowledges.
+        def release(*_args, **_kwargs):
+            if self.__resource_session is not session or self.__resource_release is not None:
+                return
+            self.__resource_release = session.release(b"Experiment finalized; releasing activity ownership.")
+
+            def released(_session):
+                if self.__resource_session is session:
+                    self.__resource_session = None
+                    self.__resource_release = None
+                    self.__resource_stop = None
+                    self.__resource_stop_deadline = None
+                    self.__resource_cleanup_error = None
+                    self.__complete_stop_reply()
+
+            def failed(state=None, reason=b"Activity cleanup could not be confirmed."):
+                if self.__resource_session is not session:
+                    return
+                self.__resource_cleanup_error = reason
+                self.__log("Activity ownership cleanup failed; provider recovery is required.",
+                           level="ERROR", reason=reason.decode("utf-8", errors="replace"))
+                self.__complete_stop_reply(cleanup_error=reason)
+
+            self.__resource_release.then(released).catch(failed)
+
+        stopping = getattr(self, "_ExperimentController__resource_stop", None)
+        if stopping is not None and stopping.is_in_progress():
+            stopping.after().then(release).catch(release)
+        else:
+            release()
+
+    def reconcile_resource_ownership(self):
+        """Clear a failed run's ownership barrier after provider recovery.
+
+        This only verifies fresh authority status. It does not command recovery,
+        resume a run, or force-release another procedure's claims.
+        """
+        result = Completion()
+        if self.__current_run is not None:
+            result.throw(state=magics.TRANSOP_STATE_REJ, reason=b"A run is still active.")
+            return result.get_handle()
+        session = getattr(self, "_ExperimentController__resource_session", None)
+        if session is None:
+            result.call(self)
+            return result.get_handle()
+
+        def reconciled(_session):
+            if self.__resource_session is session:
+                self.__resource_session = None
+                self.__resource_release = None
+                self.__resource_stop = None
+                self.__resource_stop_deadline = None
+                self.__resource_cleanup_error = None
+            result.call(self)
+
+        session.reconcile().then(reconciled).catch(result.throw)
+        return result.get_handle()
+
+    def __on_reconcile_ownership_event(self, _requester, _value, handle):
+        self.reconcile_resource_ownership().then(
+            lambda _controller: handle.ret(b"Previous activity ownership is released.")
+        ).catch(lambda state, reason: handle.fail(reason))
 
     def add_expected_run_event_stream(
         self,

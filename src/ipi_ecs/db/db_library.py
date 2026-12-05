@@ -2,6 +2,7 @@ import os
 import uuid
 import time
 import sqlite3
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ipi_ecs.db.registry import read_registry, update_registry
@@ -446,6 +447,49 @@ class Entry:
         self.__dirty_tag_keys.add(key)
         self.__removed_tag_keys.discard(key)
         self.__library.update(self)
+
+    def update_tags(
+        self,
+        changes: Mapping[str, str | float],
+        remove: Iterable[str] = (),
+    ) -> None:
+        self.__library._require_writable()
+        if not isinstance(changes, Mapping):
+            raise TypeError("Tag changes must be a mapping.")
+        if isinstance(remove, (str, bytes)) or not isinstance(remove, Iterable):
+            raise TypeError("Removed tag keys must be an iterable of text values.")
+
+        normalized_changes = dict(changes)
+        removed_keys = set(remove)
+        for key, value in normalized_changes.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("Tag keys must be non-empty text.")
+            if type(value) not in (str, float):
+                raise TypeError("Tag values must be text or floats.")
+        if any(not isinstance(key, str) or not key for key in removed_keys):
+            raise ValueError("Removed tag keys must be non-empty text.")
+        overlap = normalized_changes.keys() & removed_keys
+        if overlap:
+            raise ValueError(f"Tag keys cannot be changed and removed together: {sorted(overlap)!r}.")
+
+        previous_tags = dict(self.__tags)
+        previous_dirty_keys = set(self.__dirty_tag_keys)
+        previous_removed_keys = set(self.__removed_tag_keys)
+        for key, value in normalized_changes.items():
+            self.__tags[key] = value
+            self.__dirty_tag_keys.add(key)
+            self.__removed_tag_keys.discard(key)
+        for key in removed_keys:
+            self.__tags.pop(key, None)
+            self.__dirty_tag_keys.discard(key)
+            self.__removed_tag_keys.add(key)
+        try:
+            self.__library.update(self)
+        except Exception:
+            self.__tags = previous_tags
+            self.__dirty_tag_keys = previous_dirty_keys
+            self.__removed_tag_keys = previous_removed_keys
+            raise
 
     def _load_tag(self, key: str, value: str | float) -> None:
         self.__tags[key] = value
