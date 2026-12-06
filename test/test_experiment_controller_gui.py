@@ -1,6 +1,8 @@
 import json
 import threading
 import tkinter as tk
+from queue import Queue
+from types import SimpleNamespace
 
 import segment_bytes
 import pytest
@@ -98,6 +100,7 @@ def _gui(interface):
     gui._ExperimentControllerGUI__itf = interface
     gui._ExperimentControllerGUI__op_event_handle = None
     gui._ExperimentControllerGUI__op_transop_handle = None
+    gui._ExperimentControllerGUI__settings_write_error = None
     gui._ExperimentControllerGUI__current_op = None
     gui._ExperimentControllerGUI__status_label = _Widget()
     gui._ExperimentControllerGUI__uuid_label = _Widget()
@@ -182,6 +185,7 @@ def test_interface_uses_tagged_prepare_for_scalar_run_tags() -> None:
     interface._ExperimentInterface__start_experiment_event_sender = plain
     interface._ExperimentInterface__start_tagged_experiment_event_sender = tagged
     interface._ExperimentInterface__run_tags = {}
+    interface._ExperimentInterface__start_validator = None
 
     interface.set_run_tags({"source_calibrations": '{"schema_version":1,"bindings":[]}'})
     result = interface.start_experiment()
@@ -191,3 +195,164 @@ def test_interface_uses_tagged_prepare_for_scalar_run_tags() -> None:
     assert decode_prepare_run_tags(tagged.calls[0][0]) == {
         "source_calibrations": '{"schema_version":1,"bindings":[]}'
     }
+
+
+def test_start_validator_rejects_before_sending_prepare():
+    interface = ExperimentInterface.__new__(ExperimentInterface)
+    plain, tagged = _EventSender(), _EventSender()
+    interface._ExperimentInterface__start_experiment_event_sender = plain
+    interface._ExperimentInterface__start_tagged_experiment_event_sender = tagged
+    interface._ExperimentInterface__run_tags = {}
+
+    def validate():
+        raise ValueError("Select a calibration for the configured acquisition source.")
+
+    interface.set_start_validator(validate)
+    with pytest.raises(ValueError, match="Select a calibration"):
+        interface.start_experiment()
+    assert plain.calls == tagged.calls == []
+
+    interface.set_start_validator(None)
+    assert interface.start_experiment() == "handle"
+    assert plain.calls == [(b"", [])]
+
+
+@pytest.mark.parametrize("error", [ValueError("Missing calibration for simulated/source-1."), IOError("DDS disconnected."), None])
+def test_gui_reports_start_validation_or_connection_failure_without_pending_operation(error):
+    class Interface:
+        def start_experiment(self):
+            if error is not None:
+                raise error
+            return None
+
+    gui = _gui(Interface())
+    gui._ExperimentControllerGUI__settings_update_active = False
+    alerts = []
+    gui._ExperimentControllerGUI__alert = alerts.append
+
+    gui._ExperimentControllerGUI__on_start_experiment()
+
+    assert len(alerts) == 1
+    assert (str(error) if error is not None else "not connected") in alerts[0]
+    assert gui._ExperimentControllerGUI__op_event_handle is None
+    assert gui._ExperimentControllerGUI__current_op is None
+
+
+def test_gui_displays_provider_rejection_detail():
+    class Event:
+        def is_in_progress(self):
+            return False
+
+        def get_result(self, _target):
+            return b"EUV Acquisition: Exposure has no calibration binding for simulated/source-1."
+
+        def get_state(self, _target):
+            return magics.EVENT_REJ
+
+    interface = _RacingInterface(b"")
+    interface.get_controller_uuid = lambda: "controller"
+    gui = _gui(interface)
+    gui._ExperimentControllerGUI__op_event_handle = Event()
+    gui._ExperimentControllerGUI__current_op = "Starting"
+    alerts = []
+    gui._ExperimentControllerGUI__alert = alerts.append
+
+    gui._ExperimentControllerGUI__update_values()
+
+    assert alerts == ["Operation 'Starting' failed: EUV Acquisition: Exposure has no calibration binding for simulated/source-1."]
+    assert gui._ExperimentControllerGUI__op_event_handle is None
+
+
+@pytest.mark.parametrize("error", [None, "Invalid target"])
+def test_settings_callback_runs_only_after_all_updates_succeed(error):
+    gui = _gui(_ControlInterface())
+    gui._ExperimentControllerGUI__settings_update_active = False
+    gui._ExperimentControllerGUI__update_queue = Queue()
+    gui._ExperimentControllerGUI__applied_settings = {}
+    gui._ExperimentControllerGUI__create_settings_progress_dialog = lambda: None
+    applied = []
+
+    gui.do_update_settings({"target_time": "0", "target_dose": "5"}, lambda: applied.append("applied"))
+    gui._ExperimentControllerGUI__settings_update_active_key = "target_time"
+    gui._ExperimentControllerGUI__record_settings_update_result(error)
+    assert applied == []
+    assert gui._ExperimentControllerGUI__settings_update_active
+
+    gui._ExperimentControllerGUI__settings_update_active_key = "target_dose"
+    gui._ExperimentControllerGUI__record_settings_update_result(None)
+    assert applied == (["applied"] if error is None else [])
+    assert not gui._ExperimentControllerGUI__settings_update_active
+    assert gui._ExperimentControllerGUI__settings_applied_callback is None
+
+
+@pytest.mark.parametrize("unavailable", [IOError("DDS disconnected"), None])
+def test_settings_send_failure_waits_for_tk_and_allows_explicit_retry(unavailable):
+    class Interface(_RacingInterface):
+        def __init__(self):
+            super().__init__(b"")
+            self.writes = []
+        def set_kw(self, key, value, ret_type):
+            self.writes.append((key, value))
+            if len(self.writes) == 1:
+                if unavailable is not None:
+                    raise unavailable
+                return None
+            return SimpleNamespace(get_state=lambda: magics.TRANSOP_STATE_OK,
+                                   get_reason=lambda: None, get_value=lambda: b"")
+
+    interface = Interface()
+    gui = _gui(interface)
+    gui._ExperimentControllerGUI__settings_update_active = False
+    gui._ExperimentControllerGUI__update_queue = Queue()
+    gui._ExperimentControllerGUI__applied_settings = {}
+    gui._ExperimentControllerGUI__create_settings_progress_dialog = lambda: None
+    applied, settled_threads = [], []
+    record_result = gui._ExperimentControllerGUI__record_settings_update_result
+    def record(error):
+        settled_threads.append(threading.get_ident())
+        record_result(error)
+    gui._ExperimentControllerGUI__record_settings_update_result = record
+
+    def worker_turns():
+        class StopFlag:
+            turns = 0
+            def run(self):
+                self.turns += 1
+                return self.turns <= 2
+        errors = []
+        def run():
+            try:
+                gui._ExperimentControllerGUI__update_thread(StopFlag())
+            except Exception as exc:
+                errors.append(exc)
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert not errors
+
+    settings = {"target_time": "0", "target_dose": "5"}
+    gui.do_update_settings(settings, lambda: applied.append(threading.get_ident()))
+    worker_turns()
+    assert interface.writes == [("target_time", "0")]
+    assert gui._ExperimentControllerGUI__settings_update_active_key == "target_time"
+    assert gui._ExperimentControllerGUI__settings_update_completed == 0
+    assert settled_threads == []
+    gui._ExperimentControllerGUI__update_values()
+    assert gui._ExperimentControllerGUI__settings_update_errors == [
+        "Target time: " + (str(unavailable) if unavailable is not None else "Settings KV not available yet.")
+    ]
+    worker_turns()
+    gui._ExperimentControllerGUI__update_values()
+    assert not gui._ExperimentControllerGUI__settings_update_active
+    assert applied == []
+
+    gui.do_update_settings(settings, lambda: applied.append(threading.get_ident()))
+    for _ in settings:
+        worker_turns()
+        gui._ExperimentControllerGUI__update_values()
+    assert not gui._ExperimentControllerGUI__settings_update_active
+    assert gui._ExperimentControllerGUI__settings_update_errors == []
+    assert applied == [threading.get_ident()]
+    assert settled_threads == [threading.get_ident()] * 4
+    assert gui._ExperimentControllerGUI__applied_settings == settings

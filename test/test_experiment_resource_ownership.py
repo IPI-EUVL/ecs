@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import uuid
 import segment_bytes
+import pytest
 
 from ipi_ecs.core.completion import Completion
 from ipi_ecs.dds import magics
@@ -366,3 +367,126 @@ def test_device_failure_releases_base_pending_slot_for_a_fresh_run():
     # A late callback from the old transition must not clear the new one.
     old.fail(b"late failure")
     assert instance._ExperimentClient__preinit_handle is instance.pending
+
+
+def aborted_controller(phase):
+    session = Session()
+    instance = controller(session)
+    instance._ExperimentController__current_run = RunState("test", RunSettings())
+    instance._ExperimentController__current_phase = phase
+    instance._ExperimentController__start_run_handle = Reply()
+    instance._ExperimentController__set_run_phase = lambda *args, **kwargs: None
+    cancelled, stopped = [], []
+    if phase == ExperimentController.RUN_STATE_CAN_START:
+        instance._ExperimentController__can_start_event_handle = SimpleNamespace(abort=lambda: cancelled.append(True))
+    instance._ExperimentController__stop_aborted_run = stopped.append
+    return instance, session, cancelled, stopped
+
+
+def test_validation_rejection_releases_claims_without_starting_stop_transition():
+    instance, session, cancelled, stopped = aborted_controller(ExperimentController.RUN_STATE_CAN_START)
+    instance._ExperimentController__abort_run("Calibration missing")
+    assert cancelled == [True]
+    assert stopped == []
+    assert session.release_count == 1
+    assert instance._ExperimentController__try_start_run() == (False, b"Previous activity ownership is still being released.")
+    session.released.call(session)
+    assert instance._ExperimentController__resource_session is None
+    # Cleanup acknowledgment permits a fresh attempt, rather than retaining the
+    # old session or trying to reuse its claims.
+    attempted = []
+    instance._ExperimentController__settings = RunSettings()
+    instance._ExperimentController__current_run = None
+    def create_run(tags):
+        attempted.append(tags)
+        instance._ExperimentController__current_run = RunState("test", RunSettings())
+    instance._ExperimentController__create_run = create_run
+    instance._ExperimentController__can_start_event_provider = SimpleNamespace(call=lambda *args, **kwargs: object())
+    instance._ExperimentController__record_lifecycle_blockers = lambda *args, **kwargs: None
+    assert instance._ExperimentController__try_start_run()[0]
+    assert attempted == [None]
+
+
+def test_failed_cleanup_after_validation_still_blocks_retries():
+    instance, session, cancelled, stopped = aborted_controller(ExperimentController.RUN_STATE_CAN_START)
+    instance._ExperimentController__abort_run("Calibration missing")
+    session.released.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Device cleanup not confirmed")
+    assert instance._ExperimentController__try_start_run() == (False, b"Device cleanup not confirmed")
+    assert instance._ExperimentController__resource_session is session
+
+
+def test_validation_cleanup_waits_for_every_real_session_claim():
+    from ipi_ecs.dds.resource_session import ResourceSession
+    from test_resource_session import Subsystem
+
+    owner = Subsystem()
+    identities = [(uuid.UUID(int=1), b"control"), (uuid.UUID(int=2), b"control")]
+    session = ResourceSession(owner, identities, mode=RESOURCE_ACTIVITY)
+    session.acquire()
+    first = owner.discover().claims[0]
+    first.admit()
+    second = owner.discover().claims[0]
+    second.admit()
+    assert session.is_active()
+    instance, _, cancelled, stopped = aborted_controller(ExperimentController.RUN_STATE_CAN_START)
+    instance._ExperimentController__resource_session = session
+    instance._ExperimentController__abort_run("Calibration missing")
+    assert stopped == []
+    assert second.release_count == 1 and first.release_count == 0
+    assert not instance._ExperimentController__try_start_run()[0]
+    second.cleaned()
+    assert first.release_count == 1
+    assert not instance._ExperimentController__try_start_run()[0]
+    first.cleaned()
+    assert session.get_state() == "released"
+    assert instance._ExperimentController__resource_session is None
+
+
+def test_legacy_validation_abort_retains_stop_notification():
+    instance, session, cancelled, stopped = aborted_controller(ExperimentController.RUN_STATE_CAN_START)
+    instance._ExperimentController__resource_session = None
+    instance._ExperimentController__abort_run("Calibration missing")
+    assert len(stopped) == 1
+    assert session.release_count == 0
+
+
+@pytest.mark.parametrize("phase", [ExperimentController.RUN_STATE_PREINIT, ExperimentController.RUN_STATE_INIT, ExperimentController.RUN_STATE_RUNNING])
+def test_abort_after_validation_still_requests_stop(phase):
+    instance, session, cancelled, stopped = aborted_controller(phase)
+    instance._ExperimentController__abort_run("Device fault")
+    assert len(stopped) == 1
+    assert segment_bytes.decode(stopped[0])[2] == b"Device fault"
+
+
+@pytest.mark.parametrize("slot,callback,label", [
+    ("can_start_event_handle", "__on_can_start_returned", "Run start request failed."),
+    ("preinit_handle", "__on_preinit_returned", "Run preinitialization failed."),
+    ("init_handle", "__on_init_returned", "Run initiation failed."),
+])
+def test_protected_lifecycle_failure_preserves_each_provider_rejection(slot, callback, label):
+    instance = controller(Session())
+    acquisition, laser = uuid.uuid4(), uuid.uuid4()
+    instance._ExperimentController__require_subsystems = {acquisition: "Acquisition", laser: "Laser"}
+    rejected = SimpleNamespace(
+        is_in_progress=lambda: False, get_event_state=lambda: magics.EVENT_REJ,
+        get_states=lambda: {acquisition: (magics.EVENT_REJ, b"Missing calibration binding"),
+                            laser: (magics.EVENT_REJ, b"Interlock open")},
+        get_reason=lambda: b"Missing calibration binding; Interlock open",
+    )
+    setattr(instance, "_ExperimentController__" + slot, rejected)
+    reasons = []
+    instance._ExperimentController__abort_run = reasons.append
+    getattr(instance, "_ExperimentController" + callback)()
+    assert reasons == [label + " Acquisition: Missing calibration binding; Laser: Interlock open"]
+
+
+def test_transport_failure_without_provider_results_keeps_aggregate_reason():
+    instance = controller()
+    instance._ExperimentController__can_start_event_handle = SimpleNamespace(
+        is_in_progress=lambda: False, get_event_state=lambda: magics.EVENT_REJ,
+        get_states=lambda: {}, get_reason=lambda: b"DDS disconnected",
+    )
+    reasons = []
+    instance._ExperimentController__abort_run = reasons.append
+    instance._ExperimentController__on_can_start_returned()
+    assert reasons == ["Run start request failed. DDS disconnected"]

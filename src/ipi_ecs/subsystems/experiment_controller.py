@@ -1060,6 +1060,15 @@ class ExperimentController:
     def __abort_run(self, reason: str):
         print("Aborting run:", reason)
         print(f"Run record: {self.__run_record}")
+        # A claimed validation attempt has not entered participant preinit.
+        # Releasing its claims cancels/drains validation and runs provider
+        # cleanup; sending a stopped transition here can create work that
+        # expects initialization which never happened. Legacy unclaimed
+        # lifecycles retain their existing stop notification.
+        validation_only = (
+            getattr(self, "_ExperimentController__resource_session", None) is not None
+            and getattr(self, "_ExperimentController__current_phase", None) == self.RUN_STATE_CAN_START
+        )
         if self.__start_run_handle is not None:
             self.__start_run_handle.fail(reason.encode("utf-8"))
             self.__start_run_handle = None
@@ -1083,8 +1092,9 @@ class ExperimentController:
 
         if self.__current_run is not None:
             self.__set_run_phase(self.RUN_STATE_STOPPED, outcome="ABORTED", reason=reason)
-            self.__stop_aborted_run(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]))
-        else:
+            if not validation_only:
+                self.__stop_aborted_run(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), self.__current_run.get_uuid().bytes, reason.encode("utf-8")]))
+        elif not validation_only:
             self.__stop_aborted_run(segment_bytes.encode([self.RUN_ABORT.to_bytes(1, "big"), bytes(), reason.encode("utf-8")]))
 
         if self.__run_record is not None:
@@ -1321,12 +1331,25 @@ class ExperimentController:
             request.fail(message)
 
 
+    def __lifecycle_failure_reason(self, event_handle, summary: str) -> str:
+        details = []
+        for provider, (state, reason) in event_handle.get_states().items():
+            if state == magics.EVENT_OK:
+                continue
+            detail = self.__event_reason_text(reason) or "No reason provided."
+            details.append(f"{self.__required_subsystem_name(provider)}: {detail}")
+        if not details:
+            detail = self.__event_reason_text(event_handle.get_reason())
+            if detail:
+                details.append(detail)
+        return summary + (" " + "; ".join(details) if details else "")
+
     def __on_can_start_returned(self):
         if self.__can_start_event_handle.is_in_progress():
             return
         
         if self.__can_start_event_handle.get_event_state() != EVENT_OK:
-            self.__abort_run("Run start request failed.")
+            self.__abort_run(self.__lifecycle_failure_reason(self.__can_start_event_handle, "Run start request failed."))
             return
         
         states = self.__can_start_event_handle.get_states()
@@ -1379,7 +1402,7 @@ class ExperimentController:
             return
         
         if self.__preinit_handle.get_event_state() != EVENT_OK:
-            self.__abort_run("Run preinitialization failed.")
+            self.__abort_run(self.__lifecycle_failure_reason(self.__preinit_handle, "Run preinitialization failed."))
             return
         
         states = self.__preinit_handle.get_states()
@@ -1431,7 +1454,7 @@ class ExperimentController:
             return
         
         if self.__init_handle.get_event_state() != EVENT_OK:
-            self.__abort_run("Run initiation failed.")
+            self.__abort_run(self.__lifecycle_failure_reason(self.__init_handle, "Run initiation failed."))
             return
         
         states = self.__init_handle.get_states()
