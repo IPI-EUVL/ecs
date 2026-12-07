@@ -383,6 +383,64 @@ the affected providers. `session.reconcile()` checks fresh authority status and
 only marks the old session released after its resources are ready and its old
 claims are gone. It does not perform device recovery or resume an activity.
 
+#### Command heartbeats
+
+`CommandWatchdog` adds a short command timeout independently of the DDS ownership
+lease. A provider accepts `CommandHeartbeat(session_id, sequence, allowed=True)`
+through a protected request, then checks permission before enabling its output.
+Heartbeats use versioned `segment_bytes` encoding, a session UUID, an increasing
+unsigned 64-bit sequence, and a boolean permission. Expiry uses the provider's
+local monotonic receipt time; no sender clock synchronization is required.
+
+For a provider that has declared an `ActivityResourcePolicy` resource named
+`b"control"`, add this endpoint before registering its resource manifest:
+
+```python
+from ipi_ecs.dds import types
+from ipi_ecs.dds.command_watchdog import CommandHeartbeat, CommandWatchdog
+from ipi_ecs.dds.resources import ResourceRequirement, RESOURCE_ACTIVITY
+
+watchdog = CommandWatchdog(timeout_seconds=1.0, resource_name=b"control")
+
+def receive_heartbeat(requester, value, handle):
+    try:
+        context = handle.get_context()
+        context.begin()
+        watchdog.accept(context, value)
+        handle.ret(b"Heartbeat accepted.")
+    except Exception as exc:
+        handle.fail(str(exc).encode())
+
+heartbeat = provider.add_kv_handler(b"control_heartbeat")
+heartbeat.set_type(types.ByteTypeSpecifier())
+heartbeat.set_write_resources([ResourceRequirement(b"control", (RESOURCE_ACTIVITY,))])
+heartbeat.on_set_request(receive_heartbeat)
+```
+
+The activity owner writes the encoded heartbeat with
+`session.set(remote_heartbeat, CommandHeartbeat(session_id, sequence, allowed).encode())`.
+Keep the same session UUID and increase the sequence for each renewal. A manual
+GUI procedure may own this activity and renew it from its responsive UI loop;
+an operator co-claim cannot renew another activity's heartbeat. Operator commands
+still use the existing endpoints and their declared permissions.
+
+The provider's worker polls `needs_stop()` and stops its local output when true.
+Call `acknowledge_stop()` after that output has stopped, and check `is_permitted()`
+at execution of every explicit enable command. The helper performs no device I/O
+and never enables output itself. `allowed=False` requests a stop without retiring
+the session; a later `True` cannot erase an unacknowledged stop. Expiry or
+invalidation retires the session binding, so a delayed heartbeat cannot revive it.
+An explicit restart needs a fresh session UUID or claim and an explicit enable.
+
+Call `invalidate(claim.get_uuid())` when that claim is released, and `invalidate()`
+on provider recovery or connection loss. A different operator's release does not
+invalidate the activity. `accept()` requires the SDK's active protected context;
+cached KV values and plain wire records do not authorize commands. The immutable
+`get_binding()` records the claim, requester connection, provider and authority
+epochs, and session UUID. `get_last_sequence()`, `get_last_received_at()`, and
+`get_remaining_seconds()` expose observations for diagnostics. The helper does
+not retain a completed request context or alter the resource cleanup contract.
+
 #### Existing experiment lifecycle compatibility
 
 Experiments do not need resources unless they opt in. An existing participant
@@ -400,10 +458,80 @@ after that the controller revokes claims and still waits for provider cleanup.
 
 After provider recovery, call `reconcile_resource_ownership()` or the DDS event
 `reconcile_<experiment_type>_ownership` to verify and clear a failed run's barrier.
-This operation verifies status only; it cannot recover hardware, force takeover,
-or clear an active run. Existing controllers without required resources retain
-their current lifecycle behavior. This adapter allows device ownership to be
-migrated before moving experiment sequencing into dedicated controllers.
+Without procedure cleanup hooks, this operation verifies status only. With a
+cleanup hook, it retries that procedure cleanup before releasing participant
+claims; it rejects a retry while cleanup is still running. It does not invoke
+provider recovery, force takeover, or clear an active run. Existing controllers
+without required resources or hooks retain their current lifecycle behavior.
+
+#### Composing lifecycle work
+
+`LifecycleSequence` composes operations with the normal event-handle interface:
+
+```python
+from ipi_ecs.subsystems.lifecycle_sequence import LifecycleSequence
+
+operation = LifecycleSequence(
+    [prepare_shared_service, start_participants, finish_preparation],
+    name="Procedure preparation",
+)
+operation.after().then(on_ready).catch(on_failure)
+```
+
+Each factory takes no arguments and promptly returns a cancellable event handle.
+Factories run in order, including when an operation has already completed. A
+failed stage prevents later dispatch. The sequence aggregates participant
+`get_states()` results and exposes `is_in_progress()`, `get_event_state()`,
+`get_reason()`, progress notifications, and timing getters. `cancel(reason)` and
+`abort()` prevent later stages and wait for the original current operation to
+finish; acknowledgment of its cancellation request alone is not completion.
+The sequence supplies no worker thread: implementations must move blocking work
+off the calling thread and retain their operation until it drains.
+
+An `ExperimentController` can register procedure hooks before starting runs:
+
+```python
+controller.set_lifecycle_hooks(
+    before_prepare=procedure.prepare,
+    after_start=procedure.start,
+    before_stop=procedure.block,
+    cleanup=procedure.cleanup,
+    continue_run=procedure.check,
+    close=procedure.close,
+)
+controller.set_automation_hooks(
+    acquire=procedure.acquire_activity,
+    release=procedure.release_activity,
+)
+```
+
+The `procedure` methods above are application callbacks with these contracts:
+
+| Hook | Arguments and result | When it runs |
+| --- | --- | --- |
+| `before_prepare` | `RunState` → cancellable event handle | Before participant preinitialization |
+| `after_start` | `RunState` → cancellable event handle | After all participant initialization succeeds |
+| `before_stop` | `RunState` → cancellable event handle | Before participant stop dispatch |
+| `cleanup` | `RunState` → cancellable event handle | Before the run's participant resource claims are released |
+| `continue_run` | `RunState` → `(healthy, reason)` | Quick, cached check during the active run |
+| `close` | No arguments → cancellable event handle | Before controller shutdown disconnects DDS |
+| Automation `acquire` / `release` | Scheduler owner's UUID → cancellable event handle | When scheduling ownership is acquired or released |
+
+Transition hooks must return promptly and support cancellation. Cleanup must
+also tolerate a run that failed before preparation. A failed cleanup retains
+the ownership barrier for explicit reconciliation; a terminal run record alone
+does not permit a new run. The close hook has a bounded 45-second wait before
+disconnect, and unconfirmed cleanup is logged.
+
+Automation hooks can retain a shared service across several runs while keeping
+per-run participant resources separate. Use `controller.get_subsystem()` to
+create any additional `ResourceSession` under the controller's own registered
+identity; scheduler identity is not a delegated resource claim. The scheduling
+lease stays held until the release hook confirms cleanup. Failed acquisition
+invokes the release hook for rollback. If the scheduler is absent for 10 seconds,
+the controller aborts an active run and releases the automation scope after the
+run ends. Release failures retain the lease for retry rather than silently
+admitting another scheduler.
 
 ---
 ## Services

@@ -2,6 +2,7 @@ import multiprocessing
 import math
 import os
 import queue
+import threading
 import time
 import traceback
 import uuid
@@ -535,6 +536,12 @@ class ExperimentController:
         self.__resource_stop_deadline = None
         self.__resource_stop_request = None
         self.__resource_cleanup_error = None
+        self.__lifecycle_hooks = {}
+        self.__automation_hooks = {}
+        self.__automation_transition = None
+        self.__automation_lock = threading.RLock()
+        self.__hook_run = None
+        self.__cleanup_hook_operation = None
 
         self.__library = None
 
@@ -683,15 +690,21 @@ class ExperimentController:
         if self.__automation_owner_missing_since is None:
             self.__automation_owner_missing_since = time.monotonic()
             return
-        if self.__current_run is None and time.monotonic() - self.__automation_owner_missing_since >= 10.0:
+        if time.monotonic() - self.__automation_owner_missing_since >= 10.0:
+            if self.__current_run is not None:
+                self.__abort_run("Automation owner disconnected.")
+                return
+            if getattr(self, "_ExperimentController__automation_transition", None) is not None:
+                return
             self.__log(
                 f"Releasing automation lease for disconnected owner {owner_uuid}.",
                 level="WARN",
                 event="automation_lease_release",
             )
-            self.__automation_lease.clear()
-            self.__automation_owner_missing_since = None
-            self.__publish_automation_lease()
+            self.__automation_scope_change("release", owner_uuid, lambda: None,
+                lambda reason: self.__log("Automation cleanup remains pending: " + reason.decode(errors="replace"), level="ERROR"))
+            if self.__automation_lease.owner_uuid is not None:
+                self.__automation_owner_missing_since = time.monotonic()
 
     def __status_str_get_for_event(self, event_handle: client._InProgressEvent._Handle):
         states = []
@@ -854,6 +867,11 @@ class ExperimentController:
                 pass
     
     def __should_continue(self):
+        hook = getattr(self, "_ExperimentController__lifecycle_hooks", {}).get("continue_run")
+        if hook is not None:
+            healthy, reason = hook(self.__current_run)
+            if not healthy:
+                return False, reason
         session = getattr(self, "_ExperimentController__resource_session", None)
         if session is not None and not session.is_active():
             return False, "Experiment activity ownership was lost."
@@ -1043,6 +1061,8 @@ class ExperimentController:
 
     def __create_run(self, run_tags: dict[str, str | int | float] | None = None):
         self.__current_run = RunState(self.exp_type, self.__settings, s_uuid=self.__next_run_uuid)
+        self.__hook_run = self.__current_run
+        self.__cleanup_hook_operation = None
         print("Creating run with state:", self.__current_run.get_dict())
         self.__run_record = self.__data_thread_enqueue(
             RunRecord.create,
@@ -1108,6 +1128,9 @@ class ExperimentController:
 
     def __on_start_run_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Start run event called by:", s_uuid, param)
+        if getattr(self, "_ExperimentController__automation_transition", None) is not None:
+            handle.fail(b"Automation scope ownership is still changing.")
+            return
         allowed, reason = self.__automation_lease.can_start(s_uuid)
         if not allowed:
             handle.fail(reason.encode("utf-8"))
@@ -1119,6 +1142,9 @@ class ExperimentController:
 
     def __on_start_tagged_run_event(self, s_uuid, param, handle: client._EventHandler._IncomingEventHandle):
         print("Tagged start run event called by:", s_uuid, param)
+        if getattr(self, "_ExperimentController__automation_transition", None) is not None:
+            handle.fail(b"Automation scope ownership is still changing.")
+            return
         allowed, reason = self.__automation_lease.can_start(s_uuid)
         if not allowed:
             handle.fail(reason.encode("utf-8"))
@@ -1137,25 +1163,89 @@ class ExperimentController:
         except UnicodeDecodeError:
             handle.fail(b"Automation owner name must be UTF-8.")
             return
+        if getattr(self, "_ExperimentController__automation_transition", None) is not None:
+            handle.fail(b"Automation ownership is still changing.")
+            return
+        previous_owner = self.__automation_lease.owner_uuid
         ok, message = self.__automation_lease.acquire(s_uuid, owner_name, time.time())
         if not ok:
             handle.fail(message.encode("utf-8"))
             return
         self.__automation_owner_missing_since = None
         self.__publish_automation_lease()
-        handle.ret((magics.OP_OK + b": " + message.encode("utf-8")))
+        if previous_owner == s_uuid:
+            handle.ret(magics.OP_OK + b": " + message.encode("utf-8"))
+            return
+        self.__automation_scope_change("acquire", s_uuid,
+            lambda: handle.ret(magics.OP_OK + b": " + message.encode("utf-8")),
+            lambda reason: handle.fail(reason))
 
     def __on_release_automation_event(self, s_uuid, _param, handle: client._EventHandler._IncomingEventHandle):
         if self.__current_run is not None and self.__automation_lease.owner_uuid == s_uuid:
             handle.fail(b"Cannot release the automation lease while an exposure is active.")
             return
-        ok, message = self.__automation_lease.release(s_uuid)
-        if not ok:
-            handle.fail(message.encode("utf-8"))
+        if self.__automation_lease.owner_uuid not in (None, s_uuid):
+            handle.fail(b"Only the automation owner may release its lease.")
             return
-        self.__automation_owner_missing_since = None
-        self.__publish_automation_lease()
-        handle.ret((magics.OP_OK + b": " + message.encode("utf-8")))
+        if getattr(self, "_ExperimentController__automation_transition", None) is not None:
+            handle.fail(b"Automation ownership is still changing.")
+            return
+        if self.__automation_lease.owner_uuid is None:
+            handle.ret(magics.OP_OK + b": Automation lease is already released.")
+            return
+        self.__automation_scope_change("release", s_uuid,
+            lambda: handle.ret(magics.OP_OK + b": Automation ownership cleanup confirmed."),
+            lambda reason: handle.fail(reason))
+
+    def __automation_scope_change(self, action, owner, success, failure):
+        hook = getattr(self, "_ExperimentController__automation_hooks", {}).get(action)
+        transition = object()
+        lock = getattr(self, "_ExperimentController__automation_lock", None)
+        if lock is None:
+            self.__automation_lock = lock = threading.RLock()
+        with lock:
+            if self.__automation_transition is not None:
+                failure(b"Automation ownership is still changing.")
+                return
+            self.__automation_transition = transition
+
+        def finished():
+            with lock:
+                if self.__automation_transition is not transition:
+                    return
+                if action == "release" and self.__automation_lease.owner_uuid == owner:
+                    self.__automation_lease.release(owner)
+                self.__automation_transition = None
+                self.__automation_owner_missing_since = None
+                self.__publish_automation_lease()
+            success()
+
+        def failed(state=None, reason=b"Automation scope cleanup was not confirmed."):
+            with lock:
+                if self.__automation_transition is not transition:
+                    return
+                # Even failed acquisition may retain partial ownership. Keep the
+                # lease until its release hook positively acknowledges cleanup.
+                self.__automation_transition = None
+            if action == "acquire":
+                self.__automation_scope_change("release", owner, lambda: failure(reason),
+                    lambda cleanup_reason: failure(reason + b" Cleanup: " + cleanup_reason))
+            else:
+                failure(reason)
+
+        if hook is None:
+            finished()
+            return
+        try:
+            operation = hook(owner)
+            def completed(_operation):
+                if operation.get_event_state() == EVENT_OK:
+                    finished()
+                else:
+                    failed(reason=operation.get_reason() or b"Automation ownership change failed.")
+            operation.after().then(completed).catch(failed)
+        except Exception as exc:
+            failed(reason=str(exc).encode())
 
     def __begin_start_run(self, handle: client._EventHandler._IncomingEventHandle, run_tags):
         if self.__start_run_handle is not None:
@@ -1627,6 +1717,35 @@ class ExperimentController:
     def add_required_subsystem(self, s_uuid: uuid.UUID, name: str):
         self.__require_subsystems[s_uuid] = name
 
+    def get_subsystem(self):
+        """Return this controller's registered DDS identity, once connected."""
+        return self.__subsystem
+
+    def set_lifecycle_hooks(self, *, before_prepare=None, after_start=None,
+                            before_stop=None, cleanup=None, continue_run=None, close=None):
+        """Compose asynchronous procedure work around participant transitions.
+
+        Transition and cleanup callbacks receive the RunState and return the
+        usual cancellable event interface. ``continue_run`` is a quick, cached
+        (healthy, reason) check. ``close`` receives no arguments. Hooks must not
+        block the DDS thread; their operations retain completion and drain when
+        cancelled. No device identity or procedure policy is implied here.
+        """
+        if self.__current_run is not None:
+            raise ValueError("Configure lifecycle hooks before starting a run.")
+        self.__lifecycle_hooks = {key: value for key, value in locals().items()
+                                  if key != "self" and value is not None}
+
+    def set_automation_hooks(self, *, acquire=None, release=None):
+        """Attach ownership scopes to the scheduler lease, not individual runs.
+
+        Callbacks receive the owner's UUID and return a cancellable event
+        operation. Release is also used for owner loss. The scheduler lease
+        remains held until release has positively completed.
+        """
+        self.__automation_hooks = {key: value for key, value in
+                                    (("acquire", acquire), ("release", release)) if value is not None}
+
     def add_required_resource(self, s_uuid: uuid.UUID, name: bytes):
         """Opt into claimed, explicitly targeted lifecycle calls for this run.
 
@@ -1643,9 +1762,27 @@ class ExperimentController:
 
     def __call_run_event(self, provider, payload):
         session = getattr(self, "_ExperimentController__resource_session", None)
-        if session is None:
-            return provider.call(payload, target=[])
-        return session.call(provider, payload, target=list(self.__require_subsystems))
+        def dispatch():
+            if session is None:
+                return provider.call(payload, target=[])
+            return session.call(provider, payload, target=list(self.__require_subsystems))
+
+        hooks = getattr(self, "_ExperimentController__lifecycle_hooks", {})
+        before = after = None
+        if provider is getattr(self, "_ExperimentController__preinit_provider", None):
+            before = hooks.get("before_prepare")
+        elif provider is getattr(self, "_ExperimentController__init_provider", None):
+            after = hooks.get("after_start")
+        elif provider is getattr(self, "_ExperimentController__stop_provider", None):
+            before = hooks.get("before_stop")
+        if before is None and after is None:
+            return dispatch()
+        from ipi_ecs.subsystems.lifecycle_sequence import LifecycleSequence
+        run = getattr(self, "_ExperimentController__hook_run", None)
+        stages = ([lambda: before(run)] if before else []) + [dispatch]
+        if after:
+            stages.append(lambda: after(run))
+        return LifecycleSequence(stages, name="Experiment lifecycle")
 
     def __stop_aborted_run(self, payload):
         session = getattr(self, "_ExperimentController__resource_session", None)
@@ -1699,11 +1836,43 @@ class ExperimentController:
 
             self.__resource_release.then(released).catch(failed)
 
+        def cleanup_then_release(*_args, **_kwargs):
+            if self.__resource_session is not session or self.__resource_release is not None:
+                return
+            hook = getattr(self, "_ExperimentController__lifecycle_hooks", {}).get("cleanup")
+            if hook is None:
+                release()
+                return
+            if getattr(self, "_ExperimentController__cleanup_hook_operation", None) is not None:
+                return
+            try:
+                operation = hook(getattr(self, "_ExperimentController__hook_run", None))
+                self.__cleanup_hook_operation = operation
+            except Exception as exc:
+                cleanup_failed(reason=str(exc).encode())
+                return
+
+            def completed(_operation):
+                if self.__resource_session is not session:
+                    return
+                if operation.get_event_state() == EVENT_OK:
+                    release()
+                else:
+                    cleanup_failed(reason=operation.get_reason() or b"Procedure cleanup was not confirmed.")
+
+            operation.after().then(completed).catch(cleanup_failed)
+
+        def cleanup_failed(state=None, reason=b"Procedure cleanup was not confirmed."):
+            if self.__resource_session is not session:
+                return
+            self.__resource_cleanup_error = reason
+            self.__complete_stop_reply(cleanup_error=reason)
+
         stopping = getattr(self, "_ExperimentController__resource_stop", None)
         if stopping is not None and stopping.is_in_progress():
-            stopping.after().then(release).catch(release)
+            stopping.after().then(cleanup_then_release).catch(cleanup_then_release)
         else:
-            release()
+            cleanup_then_release()
 
     def reconcile_resource_ownership(self):
         """Clear a failed run's ownership barrier after provider recovery.
@@ -1719,17 +1888,53 @@ class ExperimentController:
         if session is None:
             result.call(self)
             return result.get_handle()
+        pending = getattr(self, "_ExperimentController__ownership_reconcile", None)
+        if pending is not None and pending[0] is session:
+            return pending[1].get_handle()
+        cleanup_operation = getattr(self, "_ExperimentController__cleanup_hook_operation", None)
+        if cleanup_operation is not None and cleanup_operation.is_in_progress():
+            result.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Procedure cleanup is still in progress.")
+            return result.get_handle()
+        self.__ownership_reconcile = (session, result)
+
+        def finished(*_args, **_kwargs):
+            if getattr(self, "_ExperimentController__ownership_reconcile", None) == (session, result):
+                self.__ownership_reconcile = None
+        result.get_handle().then(finished).catch(finished)
 
         def reconciled(_session):
-            if self.__resource_session is session:
-                self.__resource_session = None
-                self.__resource_release = None
-                self.__resource_stop = None
-                self.__resource_stop_deadline = None
-                self.__resource_cleanup_error = None
+            if self.__resource_session is not session:
+                result.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Ownership changed while cleanup was being reconciled.")
+                return
+            self.__resource_session = None
+            self.__resource_release = None
+            self.__resource_stop = None
+            self.__resource_stop_deadline = None
+            self.__resource_cleanup_error = None
             result.call(self)
 
-        session.reconcile().then(reconciled).catch(result.throw)
+        cleanup = getattr(self, "_ExperimentController__lifecycle_hooks", {}).get("cleanup")
+        if cleanup is not None and self.__resource_release is None:
+            # A procedure barrier may have failed before participant release.
+            # Retrying it must precede release of those still-active claims.
+            try:
+                operation = cleanup(getattr(self, "_ExperimentController__hook_run", None))
+                self.__cleanup_hook_operation = operation
+                def cleaned(_operation):
+                    if self.__resource_session is not session:
+                        result.throw(state=magics.TRANSOP_STATE_REJ, reason=b"Ownership changed during procedure cleanup.")
+                        return
+                    if operation.get_event_state() != EVENT_OK:
+                        result.throw(state=magics.TRANSOP_STATE_REJ,
+                                     reason=operation.get_reason() or b"Procedure cleanup remains unconfirmed.")
+                        return
+                    self.__resource_release = session.release(b"Procedure cleanup retried successfully.")
+                    self.__resource_release.then(reconciled).catch(result.throw)
+                operation.after().then(cleaned).catch(result.throw)
+            except Exception as exc:
+                result.throw(state=magics.TRANSOP_STATE_REJ, reason=str(exc).encode())
+        else:
+            session.reconcile().then(reconciled).catch(result.throw)
         return result.get_handle()
 
     def __on_reconcile_ownership_event(self, _requester, _value, handle):
@@ -1766,6 +1971,14 @@ class ExperimentController:
                 self.__finalize_run("ABORTED", "Run controller shutting down due to error.")
                 raise
         
+        hook = getattr(self, "_ExperimentController__lifecycle_hooks", {}).get("close")
+        if hook is not None:
+            operation = hook()
+            deadline = time.monotonic() + 45.0
+            while operation.is_in_progress() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if operation.is_in_progress() or operation.get_event_state() != EVENT_OK:
+                self.__log("Procedure shutdown cleanup was not confirmed before disconnect.", level="ERROR")
         self.__daemon.stop()
         self.__client.close()
         self.__logger_sock.close()
