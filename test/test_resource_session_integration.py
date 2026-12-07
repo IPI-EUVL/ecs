@@ -3,11 +3,29 @@
 import pytest
 
 from ipi_ecs.dds.resource_session import ResourceSession
+from ipi_ecs.dds.magics import EVENT_OK
 from ipi_ecs.dds.resources import ActivityResourcePolicy, ResourceRequirement, RESOURCE_ACTIVITY, RESOURCE_OPERATOR
 from ipi_ecs.dds.subsystem import KVDescriptor
 from ipi_ecs.dds.types import ByteTypeSpecifier
 
 from test_resource_integration import network, _await, _rejected
+
+
+def test_acquisition_only_event_claims_real_provider_without_lifecycle_handlers(network):
+    device = provider(network)
+    owner = network.peer("Procedure without lifecycle participants")
+    _await(owner.handle.register_resources())
+    session = ResourceSession(owner.handle, [(device.uuid, b"control")], mode=RESOURCE_ACTIVITY)
+    event = session.acquire_event()
+    assert _await(event) is event
+    assert event.get_event_state() == EVENT_OK
+    assert session.is_active()
+    assert any(claim.get_state() == b"active" for claim in _await(device.resource.get_status()).get_claims())
+    competitor = network.peer("Competing procedure")
+    _await(competitor.handle.register_resources())
+    other = ResourceSession(competitor.handle, [(device.uuid, b"control")], mode=RESOURCE_ACTIVITY)
+    assert _rejected(other.acquire_event())
+    _await(session.release())
 
 
 def provider(network, *, fail_release=False, subsystem_id=None):

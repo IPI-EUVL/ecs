@@ -13,7 +13,7 @@ import uuid
 import mt_events
 
 from ipi_ecs.core.completion import Completion
-from ipi_ecs.dds.magics import EVENT_PENDING, EVENT_REJ, TRANSOP_STATE_REJ
+from ipi_ecs.dds.magics import EVENT_OK, EVENT_PENDING, EVENT_REJ, TRANSOP_STATE_REJ
 from ipi_ecs.dds.resources import (
     CLAIM_RELEASED, RESOURCE_ACTIVITY, RESOURCE_OPERATOR, RESOURCE_READY,
 )
@@ -32,6 +32,7 @@ class _SessionEvent:
         self.__started = time.time()
         self.__event = None
         self.__failure = None
+        self.__succeeded = False
         self.__cancelled = False
         self.__dispatching = False
         self.__cancel_completion = None
@@ -77,6 +78,15 @@ class _SessionEvent:
         self.__completion.throw(state=state, reason=self.__failure)
         self.__data.call()
 
+    def complete(self):
+        """Complete an acquisition-only operation without dispatching an event."""
+        with self.__lock:
+            if self.__cancelled or self.__failure is not None:
+                return
+            self.__succeeded = True
+        self.__completion.call(self)
+        self.__data.call()
+
     def is_cancelled(self):
         with self.__lock:
             return self.__cancelled
@@ -86,6 +96,9 @@ class _SessionEvent:
             if self.__cancel_completion is not None:
                 return self.__cancel_completion.get_handle()
             self.__cancel_completion = Completion()
+            if self.__succeeded:
+                self.__cancel_completion.call(self)
+                return self.__cancel_completion.get_handle()
             self.__cancel_reason = _reason(reason)
             self.__cancelled = True
             event = self.__event
@@ -108,7 +121,7 @@ class _SessionEvent:
     def get_states(self):
         if self.__event is not None:
             return self.__event.get_states()
-        return {target: (EVENT_REJ if self.__failure is not None else EVENT_PENDING, self.__failure)
+        return {target: (EVENT_REJ if self.__failure is not None else EVENT_OK if self.__succeeded else EVENT_PENDING, self.__failure)
                 for target in self.__targets}
     def get_state(self, target): return self.get_states().get(target, (None, None))[0]
     def get_result(self, target): return self.get_states().get(target, (None, None))[1]
@@ -117,9 +130,11 @@ class _SessionEvent:
     def get_event_state(self):
         if self.__failure is not None:
             return EVENT_REJ
+        if self.__succeeded:
+            return EVENT_OK
         return EVENT_PENDING if self.__event is None else self.__event.get_event_state()
     def is_in_progress(self):
-        return self.__failure is None and (self.__event is None or self.__event.is_in_progress())
+        return not self.__succeeded and self.__failure is None and (self.__event is None or self.__event.is_in_progress())
 
 
 class ResourceSession:
@@ -205,6 +220,17 @@ class ResourceSession:
             return retry.get_handle()
         self.__next_resource(0, generation)
         return completion.get_handle()
+
+    def acquire_event(self):
+        """Acquire this scope through the ordinary cancellable event interface.
+
+        This lets a procedure compose ownership without broadcasting an empty
+        lifecycle call. As with ``call``, releasing the session drains any
+        acquisition that was cancelled while provider admission was pending.
+        """
+        event = _SessionEvent(b"resource acquisition", dict.fromkeys(provider for provider, _ in self.__resources))
+        self.acquire().then(lambda _session: event.complete()).catch(event.fail)
+        return event
 
     @staticmethod
     def __rejected(reason):

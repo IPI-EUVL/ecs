@@ -111,6 +111,38 @@ def outcome(completion):
     return results
 
 
+def test_acquisition_event_waits_for_claim_and_has_normal_event_result():
+    subsystem = Subsystem()
+    identity = uuid.uuid4(), b"control"
+    session = ResourceSession(subsystem, [identity], mode=RESOURCE_ACTIVITY)
+    event = session.acquire_event()
+    results = outcome(event.after())
+    resource = subsystem.discover()
+    assert event.is_in_progress() and not results
+    resource.claims[0].admit()
+    assert results == [(True, event)]
+    assert event.get_event_state() == EVENT_OK
+    assert event.get_state(identity[0]) == EVENT_OK
+    assert not event.is_in_progress()
+    assert session.is_active()
+
+
+def test_cancelled_acquisition_event_cannot_complete_success_after_late_admission():
+    subsystem = Subsystem()
+    identity = uuid.uuid4(), b"control"
+    session = ResourceSession(subsystem, [identity], mode=RESOURCE_ACTIVITY)
+    event = session.acquire_event()
+    results = outcome(event.after())
+    resource = subsystem.discover()
+    event.cancel(b"Operator cancelled")
+    release = outcome(session.release())
+    resource.claims[0].admit()
+    resource.claims[0].cleaned()
+    assert results == [(False, b"Operator cancelled")]
+    assert release == [(True, session)]
+    assert not session.is_active()
+
+
 def test_event_waits_for_ownership_then_uses_the_existing_provider():
     subsystem, provider = Subsystem(), Provider()
     identity = uuid.uuid4(), b"control"

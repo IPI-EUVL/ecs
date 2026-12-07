@@ -530,6 +530,7 @@ class ExperimentController:
             # uuids.UUID_TARGET_CONTROLLER: "Target Controller",
         }
         self.__required_resources = []
+        self.__procedure_resources = []
         self.__resource_session = None
         self.__resource_release = None
         self.__resource_stop = None
@@ -669,6 +670,12 @@ class ExperimentController:
                 and getattr(self, "_ExperimentController__resource_session", None) is session
                 and self.__current_phase == self.RUN_STATE_RUNNING and self.__stop_handle is None):
             self.__abort_run(reason)
+        elif should_continue and self.__current_run is run and self.__current_phase == self.RUN_STATE_RUNNING:
+            completed = getattr(self, "_ExperimentController__lifecycle_hooks", {}).get("completed_run")
+            if completed is not None:
+                finished, reason = completed(run)
+                if finished and self.__current_run is run and self.__stop_handle is None:
+                    self.stop_run(reason or "Procedure completed.")
 
     def __publish_automation_lease(self):
         if self.__automation_lease_kv is not None:
@@ -1289,7 +1296,8 @@ class ExperimentController:
 
         if getattr(self, "_ExperimentController__required_resources", ()):
             resource_providers = {provider for provider, _name in self.__required_resources}
-            if resource_providers != set(self.__require_subsystems):
+            procedure_providers = {provider for provider, _name in getattr(self, "_ExperimentController__procedure_resources", ())}
+            if resource_providers - procedure_providers != set(self.__require_subsystems) - procedure_providers:
                 return False, b"Each lifecycle participant must have a required resource."
             from ipi_ecs.dds.resource_session import ResourceSession
             from ipi_ecs.dds.resources import RESOURCE_ACTIVITY
@@ -1380,8 +1388,10 @@ class ExperimentController:
     def __on_stop_returned(self):
         failed = [self.__required_subsystem_name(provider) for provider in self.__require_subsystems
                   if self.__stop_handle.get_state(provider) != EVENT_OK]
-        if failed:
-            reason = "Stop was not confirmed by: " + ", ".join(failed)
+        operation_failed = getattr(self.__stop_handle, "get_event_state", lambda: EVENT_OK)() != EVENT_OK
+        if failed or operation_failed:
+            reason = ("Stop was not confirmed by: " + ", ".join(failed) if failed else
+                      self.__lifecycle_failure_reason(self.__stop_handle, "Procedure stop was not confirmed."))
             self.__set_run_phase(self.RUN_STATE_STOPPED, outcome="ABORTED", reason=reason)
             self.__defer_stop_reply(False, reason.encode("utf-8"))
             self.__finalize_run("ABORTED", reason)
@@ -1722,7 +1732,7 @@ class ExperimentController:
         return self.__subsystem
 
     def set_lifecycle_hooks(self, *, before_prepare=None, after_start=None,
-                            before_stop=None, cleanup=None, continue_run=None, close=None):
+                            before_stop=None, cleanup=None, continue_run=None, completed_run=None, close=None):
         """Compose asynchronous procedure work around participant transitions.
 
         Transition and cleanup callbacks receive the RunState and return the
@@ -1730,6 +1740,10 @@ class ExperimentController:
         (healthy, reason) check. ``close`` receives no arguments. Hooks must not
         block the DDS thread; their operations retain completion and drain when
         cancelled. No device identity or procedure policy is implied here.
+
+        ``completed_run`` is an optional cached (finished, reason) check. It
+        requests the ordinary stop/cleanup sequence after a healthy finite
+        procedure finishes, without reporting successful completion as a fault.
         """
         if self.__current_run is not None:
             raise ValueError("Configure lifecycle hooks before starting a run.")
@@ -1760,11 +1774,23 @@ class ExperimentController:
         if identity not in self.__required_resources:
             self.__required_resources.append(identity)
 
+    def add_procedure_resource(self, s_uuid: uuid.UUID, name: bytes):
+        """Claim a resource without making its provider a lifecycle participant.
+
+        Procedure hooks own the work and cleanup. Device services need not
+        implement experiment events merely to be used by a procedure.
+        """
+        self.add_required_resource(s_uuid, name)
+        if (s_uuid, name) not in self.__procedure_resources:
+            self.__procedure_resources.append((s_uuid, name))
+
     def __call_run_event(self, provider, payload):
         session = getattr(self, "_ExperimentController__resource_session", None)
         def dispatch():
             if session is None:
                 return provider.call(payload, target=[])
+            if not self.__require_subsystems:
+                return session.acquire_event()
             return session.call(provider, payload, target=list(self.__require_subsystems))
 
         hooks = getattr(self, "_ExperimentController__lifecycle_hooks", {})

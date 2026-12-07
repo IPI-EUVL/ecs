@@ -5,6 +5,7 @@ import uuid
 from ipi_ecs.core.completion import Completion
 from ipi_ecs.dds.magics import EVENT_OK, EVENT_PENDING, EVENT_REJ
 from ipi_ecs.subsystems.experiment_controller import AutomationLease
+from ipi_ecs.subsystems.experiment_controller import ExperimentController
 from test_experiment_resource_ownership import controller, Reply, Session
 
 
@@ -173,3 +174,71 @@ def test_duplicate_cleanup_reconciliation_joins_one_operation_and_cannot_touch_n
     next_session = Session()
     instance._ExperimentController__resource_session = next_session
     assert next_session.release_count == 0 and calls == ["cleanup", "cleanup"]
+
+
+def test_procedure_resource_without_participants_still_waits_for_acquisition():
+    acquired = Operation()
+    calls = []
+    session = SimpleNamespace(acquire_event=lambda: calls.append("acquire") or acquired)
+    instance = controller(session)
+    provider = SimpleNamespace(call=lambda *_args, **_kwargs: calls.append("unexpected broadcast"))
+    operation = instance._ExperimentController__call_run_event(provider, b"run")
+    assert calls == ["acquire"]
+    assert operation.is_in_progress()
+    acquired.finish()
+    assert operation.get_event_state() == EVENT_OK
+
+
+def test_procedure_resource_declaration_is_idempotent_and_does_not_add_participant():
+    instance = controller()
+    instance._ExperimentController__procedure_resources = []
+    identity = uuid.uuid4()
+    instance.add_procedure_resource(identity, b"control")
+    instance.add_procedure_resource(identity, b"control")
+    assert instance._ExperimentController__required_resources == [(identity, b"control")]
+    assert instance._ExperimentController__procedure_resources == [(identity, b"control")]
+    assert instance._ExperimentController__require_subsystems == {}
+
+
+def test_completed_finite_hook_uses_normal_stop_and_preserves_completion_reason():
+    instance = controller(Session())
+    run = object()
+    instance.set_lifecycle_hooks(completed_run=lambda current: (current is run, "All waveforms saved"))
+    instance._ExperimentController__current_run = run
+    instance._ExperimentController__current_phase = ExperimentController.RUN_STATE_RUNNING
+    instance._ExperimentController__should_continue = lambda: (True, None)
+    stopped, aborted = [], []
+    instance.stop_run = stopped.append
+    instance._ExperimentController__abort_run = aborted.append
+    instance._ExperimentController__check_active_run()
+    assert stopped == ["All waveforms saved"]
+    assert not aborted
+
+
+def test_failed_health_takes_precedence_over_finite_completion():
+    instance = controller(Session())
+    completion_calls = []
+    instance.set_lifecycle_hooks(completed_run=lambda _run: completion_calls.append(True) or (True, "done"))
+    instance._ExperimentController__current_run = object()
+    instance._ExperimentController__current_phase = ExperimentController.RUN_STATE_RUNNING
+    instance._ExperimentController__should_continue = lambda: (False, "Source stopped")
+    aborted = []
+    instance._ExperimentController__abort_run = aborted.append
+    instance._ExperimentController__check_active_run()
+    assert aborted == ["Source stopped"]
+    assert not completion_calls
+
+
+def test_failed_procedure_stop_without_participants_is_recorded_as_aborted():
+    instance = controller(Session())
+    stopped = Operation()
+    stopped.finish(b"Bias output OFF was not confirmed")
+    instance._ExperimentController__stop_handle = stopped
+    phases, finalizations = [], []
+    instance._ExperimentController__set_run_phase = lambda *args, **kwargs: phases.append((args, kwargs))
+    instance._ExperimentController__finalize_run = lambda *args: finalizations.append(args)
+    ok, reason = instance._ExperimentController__on_stop_returned()
+    assert not ok
+    assert b"Bias output OFF was not confirmed" in reason
+    assert phases[0][1]["outcome"] == "ABORTED"
+    assert finalizations[0][0] == "ABORTED"

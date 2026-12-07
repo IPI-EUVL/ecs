@@ -514,6 +514,7 @@ The `procedure` methods above are application callbacks with these contracts:
 | `before_stop` | `RunState` → cancellable event handle | Before participant stop dispatch |
 | `cleanup` | `RunState` → cancellable event handle | Before the run's participant resource claims are released |
 | `continue_run` | `RunState` → `(healthy, reason)` | Quick, cached check during the active run |
+| `completed_run` | `RunState` → `(finished, reason)` | Requests ordinary stop/cleanup when a healthy finite procedure completes |
 | `close` | No arguments → cancellable event handle | Before controller shutdown disconnects DDS |
 | Automation `acquire` / `release` | Scheduler owner's UUID → cancellable event handle | When scheduling ownership is acquired or released |
 
@@ -532,6 +533,18 @@ invokes the release hook for rollback. If the scheduler is absent for 10 seconds
 the controller aborts an active run and releases the automation scope after the
 run ends. Release failures retain the lease for retry rather than silently
 admitting another scheduler.
+
+Use `add_procedure_resource(provider_uuid, resource_name)` for a resource whose
+provider does not participate in experiment lifecycle events. It is claimed
+before procedure preparation and retained through cleanup, just like required
+participant resources. This also supports procedures implemented entirely by
+hooks, with no experiment-client participants. Empty participant lists do not
+skip acquisition of their declared resource claims. A failed hook is a failed
+transition even when there are no participant responses.
+
+`ResourceSession.acquire_event()` exposes acquisition through the ordinary
+cancellable event-handle interface for use in `LifecycleSequence`. Cancellation
+drains acquisition and claim cleanup; it does not grant permission to proceed.
 
 ---
 ## Services
