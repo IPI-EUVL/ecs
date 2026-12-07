@@ -9,6 +9,7 @@ import segment_bytes
 
 from ipi_ecs.core.completion import Completion
 from ipi_ecs.dds.client import DDSClient, _EventHandler
+from ipi_ecs.dds import resource_client
 from ipi_ecs.dds.resource_client import _ProtectedEvent, _ResourceClaim, _ResourceOperation, _SubsystemResources
 from ipi_ecs.dds.magics import EVENT_OK, EVENT_PENDING, EVENT_REJ
 from ipi_ecs.dds.types import ByteTypeSpecifier
@@ -307,6 +308,61 @@ def test_delayed_status_snapshot_cannot_revive_a_disconnected_borrower_claim():
     assert not claim.is_active()
     # Even a second observation delivered after negotiation must not revive it.
     h.owner.observe(replace(delayed, revision=6))
+    assert not claim.is_active()
+
+
+def test_idle_requester_probes_authority_between_activities(monkeypatch):
+    h = Harness()
+    now = [100.0]
+    monkeypatch.setattr(resource_client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    h.owner._SubsystemResources__last_authority_reply = now[0]
+    for _ in range(8):
+        now[0] += 5
+        h.owner._SubsystemResources__maintain_once()
+        assert h.owner.is_ready()
+        _, operation, fields, reply = h.client.requests[-1]
+        assert operation == b"capabilities" and fields == ()
+        reply.call(segment_bytes.encode([b"1", h.authority.bytes,
+                                          h.owner._SubsystemResources__connection_id.bytes]))
+        assert h.owner._SubsystemResources__last_authority_reply == now[0]
+    assert len(h.client.requests) == 8
+    assert not h.owner._SubsystemResources__watchdog_tripped
+
+
+@pytest.mark.parametrize("owns_resource", [False, True])
+def test_missing_authority_replies_still_latch_watchdog(monkeypatch, owns_resource):
+    h = Harness()
+    if owns_resource:
+        h.add()
+        h.owner.registered = True
+    now = [100.0]
+    monkeypatch.setattr(resource_client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    h.owner._SubsystemResources__last_authority_reply = now[0]
+    for _ in range(5):
+        now[0] += 5
+        h.owner._SubsystemResources__maintain_once()
+    assert not h.owner.is_ready()
+    assert h.owner._SubsystemResources__watchdog_tripped
+    assert len(h.client.requests) == 4
+    assert {operation for _, operation, _, _ in h.client.requests} == {
+        b"status" if owns_resource else b"capabilities"}
+    # A late successful probe cannot authorize cached work or undo the trip.
+    h.client.requests[-1][3].call(b"late")
+    h.owner._SubsystemResources__maintain_once()
+    assert len(h.client.requests) == 4
+    assert not h.owner.is_ready()
+
+
+def test_active_requester_renews_claim_without_redundant_idle_probe():
+    h = Harness()
+    info = replace(h.info(requester=h.provider), state=CLAIM_ACTIVE,
+                   connection_id=h.owner._SubsystemResources__connection_id)
+    claim = _ResourceClaim(h.owner, info.provider_uuid, info.resource_name, info.mode, "test", info.binding)
+    h.owner.claims.append(claim)
+    claim._acquired(info.encode())
+    h.owner._SubsystemResources__maintain_once()
+    assert [operation for _, operation, _, _ in h.client.requests] == [b"renew"]
+    h.client.requests[-1][3].throw(state=EVENT_REJ, reason=b"Authority unavailable")
     assert not claim.is_active()
 
 

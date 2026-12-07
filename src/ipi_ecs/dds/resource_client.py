@@ -617,21 +617,33 @@ class _SubsystemResources:
         # query status so an unresponsive authority cannot authorize cached work
         # indefinitely. A watchdog trip requires explicit registration/recovery.
         while not self.__stop.wait(5.0):
-            if not self.is_ready():
-                continue
-            if time.monotonic() - self.__last_authority_reply > 20.0:
-                self.__watchdog_tripped = True
-                self.__connection_changed(type("Lost", (), {"ready": False})())
-                continue
-            for claim in tuple(self.claims):
-                if claim.is_active():
-                    try:
-                        claim.renew().catch(lambda state, reason, c=claim: c._lost())
-                    except Exception:
-                        claim._lost()
-            for name in tuple(self.local):
-                if self.registered:
-                    self.request(b"status", self.get_uuid().bytes, name)
+            self.__maintain_once()
+
+    def __maintain_once(self):
+        if not self.is_ready():
+            return
+        if time.monotonic() - self.__last_authority_reply > 20.0:
+            self.__watchdog_tripped = True
+            self.__connection_changed(type("Lost", (), {"ready": False})())
+            return
+        requested = False
+        for claim in tuple(self.claims):
+            if claim.is_active():
+                try:
+                    claim.renew().catch(lambda state, reason, c=claim: c._lost())
+                    requested = True
+                except Exception:
+                    claim._lost()
+        for name in tuple(self.local):
+            if self.registered:
+                self.request(b"status", self.get_uuid().bytes, name)
+                requested = True
+        if not requested:
+            # Requester-only clients remain connected between activities, with
+            # no claims to renew or local resource status to query. Probe the
+            # authority rather than treating that deliberate silence as loss.
+            # Only a reply refreshes liveness; a real timeout remains latched.
+            self.request(b"capabilities")
 
     def get_uuid(self):
         return self.__subsystem.get_uuid()
