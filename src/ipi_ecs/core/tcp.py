@@ -480,7 +480,14 @@ class TCPServer:
 
     def __accept_thread(self, stop_flag : daemon.StopFlag):
         while stop_flag.run():
-            c_socket, addr = self.__socket.accept()
+            try:
+                c_socket, addr = self.__socket.accept()
+            except OSError:
+                # Closing the listener interrupts accept on Windows. This is
+                # normal shutdown, rather than a daemon failure.
+                if not stop_flag.run():
+                    return
+                raise
 
             handler = TCPServerSocket(c_socket, addr)
             #print(f"{handler.remote()} has connected.")

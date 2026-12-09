@@ -12,6 +12,7 @@ import ipi_ecs.core.daemon as daemon
 import ipi_ecs.core.transactions as transactions
 from ipi_ecs.dds.subsystem import SubsystemInfo, StatusItem, SubsystemStatus
 from ipi_ecs.dds.magics import *
+from ipi_ecs.dds.resource_server import ResourceServer
 from ipi_ecs.logging.client import LogClient
 
 
@@ -42,6 +43,8 @@ class _DDSServer:
 
             self.__handshake_received = False
             self.__uuid = uuid.UUID(bytes=bytes(16))
+            self.__connection_id = uuid.uuid4()
+            self.__resource_updates_enabled = False
 
             self.__daemon = daemon.Daemon(exception_handler=server.handle_exception)
             self.__daemon.add(self.__thread)
@@ -96,6 +99,9 @@ class _DDSServer:
                         status = StatusItem.decode(b_status)
                         s_uuid = uuid.UUID(bytes=b_s_uuid)
 
+                        if not self.__server.validate_requester(self, s_uuid):
+                            continue
+
                         s = self.__server.find_subsystem(s_uuid=s_uuid)
                         s.add_status_item(status)
 
@@ -111,6 +117,8 @@ class _DDSServer:
                         status = int.from_bytes(b_status, byteorder="big")
                         s_uuid = uuid.UUID(bytes=b_s_uuid)
 
+                        if not self.__server.validate_requester(self, s_uuid):
+                            continue
                         s = self.__server.find_subsystem(s_uuid=s_uuid)
                         s.clear_status_item(status)
 
@@ -120,6 +128,8 @@ class _DDSServer:
                         e_uuid = uuid.UUID(bytes=b_e_uuid)
                         status = int.from_bytes(b_status, byteorder="big")
                         value = b_value
+                        if not self.__server.validate_requester(self, s_uuid):
+                            continue
                         self.__server.event_returned(s_uuid, e_uuid, status, value)
                 except Exception as e:
                     self.__logger.log(f"Exception while trying to decode client message: {d.hex()}", level="ERROR", l_type="SW", subsystem="DDS Server")
@@ -137,8 +147,8 @@ class _DDSServer:
 
                 self.__uuid = uuid.UUID(bytes=handle.get_result())
                 #print(f"Got client UUID: ", self.__uuid)
-                self.__transactions.send_transaction(bytes([TRANSACT_CONN_READY])).then(self.__transact_status_change)
-                self.__server.got_client_uuid(self)
+                if self.__server.got_client_uuid(self):
+                    self.__transactions.send_transaction(bytes([TRANSACT_CONN_READY])).then(self.__transact_status_change)
 
             if handle.get_data()[0] == TRANSACT_CONN_READY:
                 if handle.get_state() != transactions.TransactionManager.OutgoingTransactionHandle.STATE_RET:
@@ -149,6 +159,10 @@ class _DDSServer:
         def __receive_transact(self):
             # pylint: disable=unbalanced-tuple-unpacking
             t = self.__transactions.get_incoming()
+
+            if self.closed():
+                t.nak()
+                return
 
             try:
 
@@ -161,14 +175,26 @@ class _DDSServer:
                         t.nak()
                     return
 
+                elif t.get_data()[0] == TRANSACT_RESOURCE:
+                    self.__server.resource_request(self, t, t.get_data()[1:])
+                    return
+
                 elif t.get_data()[0] == TRANSACT_SET_KV:
                     (t_uuid, s_uuid, t_k, t_v) = segment_bytes.decode(t.get_data()[1:])
+
+                    if not self.__server.validate_requester(self, uuid.UUID(bytes=s_uuid)):
+                        t.ret(bytes([TRANSOP_STATE_REJ]) + b"Requester is not registered on this connection.")
+                        return
 
                     self.__server.set_kv(t, uuid.UUID(bytes=s_uuid), uuid.UUID(bytes=t_uuid), t_k, t_v)
                     return
 
                 elif t.get_data()[0] == TRANSACT_GET_KV:
                     (t_uuid, s_uuid, t_k) = segment_bytes.decode(t.get_data()[1:])
+
+                    if not self.__server.validate_requester(self, uuid.UUID(bytes=s_uuid)):
+                        t.ret(bytes([TRANSOP_STATE_REJ]) + b"Requester is not registered on this connection.")
+                        return
 
                     self.__server.get_kv(t, uuid.UUID(bytes=s_uuid), uuid.UUID(bytes=t_uuid), t_k)
                     return
@@ -203,6 +229,10 @@ class _DDSServer:
                 
                 elif t.get_data()[0] == TRANSACT_CALL_EVENT:
                     b_t_uuids, b_s_uuid, name, param = segment_bytes.decode(t.get_data()[1:])
+
+                    if not self.__server.validate_requester(self, uuid.UUID(bytes=b_s_uuid)):
+                        t.ret(bytes([TRANSOP_STATE_REJ]) + b"Requester is not registered on this connection.")
+                        return
 
                     t_uuids = []
                     for t_uuid in segment_bytes.decode(b_t_uuids):
@@ -253,6 +283,15 @@ class _DDSServer:
 
         def get_uuid(self):
             return self.__uuid
+
+        def get_connection_id(self):
+            return self.__connection_id
+
+        def enable_resource_updates(self):
+            self.__resource_updates_enabled = True
+
+        def resource_updates_enabled(self):
+            return self.__resource_updates_enabled
         
         def close(self):
             self.__daemon.stop()
@@ -315,6 +354,13 @@ class _DDSServer:
         
         def update_info(self, info: SubsystemInfo):
             self.__info = info
+
+        def get_client(self):
+            return self.__client
+
+        def clear_protected_cache(self, key: bytes):
+            self.__kv_store.pop(key, None)
+            self.__kv_subscribers.pop(key, None)
 
         def on_set_kv_request(self, r_uuid : uuid.UUID, t : transactions.TransactionManager.IncomingTransactionHandle, key: bytes, val: bytes):
             if r_uuid == self.__info.get_uuid():
@@ -462,6 +508,7 @@ class _DDSServer:
         self.__in_progress_events = dict()
 
         self.__pending_subscribers = []
+        self.__resources = ResourceServer(self)
 
         self.__event_consumer = mt_events.EventConsumer()
 
@@ -485,6 +532,7 @@ class _DDSServer:
     def __disconnected_client(self):
         for client in self.__clients:
             if client.closed():
+                self.__resources.disconnect(client.get_connection_id())
                 if not client.is_shutdown():
                     self.__log(f"Client {client.get_uuid()} has abruptly closed the connection", level="WARN", event="CONN")
                 
@@ -494,14 +542,15 @@ class _DDSServer:
                     #print("Client disconnected before config was finished!")
                     continue
 
-                self.__clients_uuid.pop(client.get_uuid())
+                if self.__clients_uuid.get(client.get_uuid()) is client:
+                    self.__clients_uuid.pop(client.get_uuid())
 
                 removed = True
                 while removed:
                     removed = False
 
                     for s in self.__subsystems.values():
-                        if s.get_client_uuid() == client.get_uuid():
+                        if s.get_client() is client:
                             self.__log(f"Subsystem {s.get_info().get_name()} has disconnected", level="DEBUG", event="CONN")
 
                             s.bind_client(None)
@@ -521,6 +570,8 @@ class _DDSServer:
         while stop_flag.run():
             e = self.__event_consumer.get()
 
+            self.__resources.tick()
+
             if e == self.__E_ON_CLIENT_CONNECT:
                 self.__new_client()
 
@@ -528,12 +579,25 @@ class _DDSServer:
                 self.__disconnected_client()
 
     def got_client_uuid(self, client : "_DDSServer._ClientConnection"):
+        existing = self.__clients_uuid.get(client.get_uuid())
+        if existing is not None and existing is not client and not existing.closed():
+            self.__log("Rejected a duplicate live DDS client identity.", level="WARNING", event="CONN")
+            client.close()
+            return False
         self.__log(f"Client {client.get_uuid()} has connected", level="DEBUG", event="CONN")
 
         self.__clients_uuid[client.get_uuid()] = client
+        return True
 
     def register_subsystem(self, c_uuid : uuid.UUID, s_info : SubsystemInfo):
         subsystem = self.find_subsystem(s_uuid=s_info.get_uuid())
+
+        if subsystem is not None:
+            previous = subsystem.get_client()
+            resources = getattr(self, "_DDSServer__resources", None)
+            if previous is not None and not previous.ok() and resources is not None:
+                # Reconnection can precede the server's disconnect sweep.
+                resources.disconnect(previous.get_connection_id())
 
         if subsystem is None:
             self.__subsystems[s_info.get_uuid()] = self._SubsystemClient(s_info)
@@ -551,8 +615,9 @@ class _DDSServer:
             #    print("Subsystem is TEMPORARY. It will be removed once it's client disconnects!")
 
         if subsystem.get_client_uuid() == c_uuid:
-            subsystem.update_info(s_info)
-            return True
+            if subsystem.get_client() is self.__clients_uuid[c_uuid]:
+                subsystem.update_info(s_info)
+                return True
         
         ok = subsystem.bind_client(self.__clients_uuid[c_uuid])
 
@@ -572,6 +637,16 @@ class _DDSServer:
             t.ret(bytes([TRANSOP_STATE_REJ]) + E_SUBSYSTEM_NOT_FOUND)
             return
 
+        if self.is_resource_protected(t_uuid, b"kv_write", key):
+            t.ret(bytes([TRANSOP_STATE_REJ]) + b"Protected value requires a resource claim.")
+            return
+        if self.is_resource_protected(t_uuid, b"kv_read", key):
+            # Publication must never create a readable cache or feed old subscribers.
+            s.clear_protected_cache(key)
+            if r_uuid == t_uuid:
+                t.ret(bytes([TRANSOP_STATE_REJ]) + b"Protected reads cannot be published through the legacy cache.")
+                return
+
         s.on_set_kv_request(r_uuid, t, key, val)
 
     def get_kv(self, t : transactions.TransactionManager.IncomingTransactionHandle, r_uuid : uuid.UUID, t_uuid : uuid.UUID, key: bytes):
@@ -581,6 +656,10 @@ class _DDSServer:
 
         if s is None:
             t.ret(bytes([TRANSOP_STATE_REJ]) + E_SUBSYSTEM_NOT_FOUND)
+            return
+
+        if self.is_resource_protected(t_uuid, b"kv_read", key):
+            t.ret(bytes([TRANSOP_STATE_REJ]) + b"Protected value requires a resource claim.")
             return
 
         s.on_get_kv_request(r_uuid, t, key)
@@ -608,6 +687,10 @@ class _DDSServer:
                 subsystems.append(s)
         else:
             subsystems = self.__subsystems.values()
+
+        if any(self.is_resource_protected(s.get_uuid(), b"event", name) for s in subsystems):
+            t.ret(bytes([TRANSOP_STATE_REJ]) + b"Protected event requires a resource claim.")
+            return
 
         e_uuid = uuid.uuid4()
         sent_status = []
@@ -639,6 +722,8 @@ class _DDSServer:
         return self.__daemon.is_alive()
     
     def subscribe(self, r_uuid: uuid.UUID, s_uuid: uuid.UUID, key: bytes):
+        if self.is_resource_protected(s_uuid, b"kv_read", key):
+            return
         s = self.find_subsystem(s_uuid=s_uuid)
         r = self.__clients_uuid.get(r_uuid)
 
@@ -663,8 +748,41 @@ class _DDSServer:
             c.on_system_update(data)
 
     def close(self):
+        self.__resources.close()
         self.__daemon.stop()
         self.__server.close()
+
+    def validate_requester(self, connection, requester_uuid):
+        subsystem = self.find_subsystem(s_uuid=requester_uuid)
+        return subsystem is not None and subsystem.get_client() is connection and not connection.closed()
+
+    def is_resource_protected(self, provider_uuid, kind, endpoint):
+        resources = getattr(self, "_DDSServer__resources", None)
+        return resources is not None and resources.is_protected(provider_uuid, kind, endpoint)
+
+    def resource_request(self, connection, transaction, payload):
+        self.__resources.handle_request(connection, transaction, payload)
+
+    def clear_protected_cache(self, provider_uuid, key):
+        subsystem = self.find_subsystem(s_uuid=provider_uuid)
+        if subsystem is not None:
+            subsystem.clear_protected_cache(key)
+
+    def publish_resource_status(self, status, connection=None):
+        packet = bytes([MAGIC_RESOURCE_UPDATE]) + status.encode()
+        connections = (connection,) if connection is not None else tuple(self.__clients)
+        for target in connections:
+            if target.resource_updates_enabled() and not target.closed():
+                target.send(packet)
+
+    def send_resource_feedback(self, requester_uuid, connection_id, operation_id, reason):
+        subsystem = self.find_subsystem(s_uuid=requester_uuid)
+        target = None if subsystem is None else subsystem.get_client()
+        if target is None or target.closed() or target.get_connection_id() != connection_id:
+            raise ValueError("Resource command requester connection is no longer current.")
+        target.send(bytes([MAGIC_RESOURCE_FEEDBACK]) + segment_bytes.encode([
+            requester_uuid.bytes, operation_id.bytes, reason,
+        ]))
 
     def find_subsystem(self, name =  None, s_uuid = None) -> _SubsystemClient:
         if name is not None:

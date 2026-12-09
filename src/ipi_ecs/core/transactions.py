@@ -1,4 +1,6 @@
 import queue
+import logging
+import threading
 import uuid
 import mt_events
 
@@ -6,6 +8,8 @@ MAGIC_NEW_TRANS = 0x00
 MAGIC_ACK_TRANS = 0x01
 MAGIC_NAK_TRANS = 0x02
 MAGIC_RET_TRANS = 0x03
+
+_logger = logging.getLogger(__name__)
 
 class TransactionManager:
     class __IncomingTransactionData:
@@ -56,31 +60,23 @@ class TransactionManager:
             self.__result = None
             self.__tm = tm
 
-            self.__ack = None
-            self.__abort = False
+            self.__state = self.STATE_PENDING
+            self.__lock = threading.Lock()
 
             self.__event_state_change = mt_events.Event()
 
-            self.__cb_fn = None
-            self.__cb_pargs = None
-            self.__cb_kwargs = None
+            self.__callbacks = []
 
             self.__uuid = uuid.uuid4()
 
         def finished(self, res_data):
-            self.__result = res_data
-            self.__event_state_change.call()
-            self.__call_cb()
+            self.__transition(self.STATE_RET, res_data)
 
         def receive_ack(self):
-            self.__ack = True
-            self.__event_state_change.call()
-            self.__call_cb()
+            self.__transition(self.STATE_ACK)
 
         def receive_nak(self):
-            self.__ack = False
-            self.__event_state_change.call()
-            self.__call_cb()
+            self.__transition(self.STATE_NAK)
 
         def get_data(self):
             return self.__data
@@ -89,39 +85,55 @@ class TransactionManager:
             return self.__uuid
         
         def get_result(self):
-            return self.__result
+            with self.__lock:
+                return self.__result
         
         def get_state(self):
-            if self.__abort:
-                return self.STATE_ABORTED
-            elif self.__result is not None:
-                return self.STATE_RET
-            elif self.__ack is None:
-                return self.STATE_PENDING
-            elif self.__ack:
-                return self.STATE_ACK
-            
-            return self.STATE_NAK
+            with self.__lock:
+                return self.__state
         
         def on_state_change(self):
             return self.__event_state_change
 
-        def then(self, fn, pargs = [], kwargs = dict()):
-            self.__cb_fn = fn
-            self.__cb_pargs = pargs
-            self.__cb_kwargs = dict(kwargs)
+        def then(self, fn, pargs=None, kwargs=None):
+            if not callable(fn):
+                raise TypeError("Transaction callback must be callable.")
+            callback = (fn, tuple(() if pargs is None else pargs), dict(kwargs or {}))
+            with self.__lock:
+                state, result = self.__state, self.__result
+                if state in (self.STATE_PENDING, self.STATE_ACK):
+                    self.__callbacks.append(callback)
+            if state != self.STATE_PENDING:
+                self.__notify(callback, state, result)
 
-            self.__cb_kwargs["handle"] = self
+        def __transition(self, state, result=None):
+            with self.__lock:
+                if self.__state not in (self.STATE_PENDING, self.STATE_ACK):
+                    return
+                if state == self.__state:
+                    return
+                self.__state = state
+                self.__result = result
+                callbacks = tuple(self.__callbacks)
+                if state != self.STATE_ACK:
+                    self.__callbacks.clear()
+            self.__event_state_change.call()
+            for callback in callbacks:
+                self.__notify(callback, state, result)
 
-        def __call_cb(self):
-            if self.__cb_fn is not None:
-                self.__cb_fn(*self.__cb_pargs, **self.__cb_kwargs)
+        def __notify(self, callback, state, result):
+            fn, args, kwargs = callback
+            # A stable notification view prevents an ACK callback racing a RET
+            # from observing the terminal result as a second terminal delivery.
+            handle = TransactionManager.OutgoingTransactionHandle(self, state, result)
+            try:
+                fn(*args, **(kwargs | {"handle": handle}))
+            except Exception:
+                _logger.exception("Transaction callback failed.")
 
         def abort(self):
             self.__tm.abort(self.get_uuid())
-            self.__abort = True
-            self.__event_state_change.call()
-            self.__call_cb()
+            self.__transition(self.STATE_ABORTED)
 
     class OutgoingTransactionHandle:
         STATE_PENDING = 0
@@ -129,32 +141,40 @@ class TransactionManager:
         STATE_NAK = 2
         STATE_RET = 3
         STATE_ABORTED = 4
-        def __init__(self, handle : "TransactionManager.__OutgoingTransactionData"):
+        def __init__(self, handle : "TransactionManager.__OutgoingTransactionData", state=None, result=None):
             self.__handle = handle
+            self.__state = state
+            self.__result = result
 
         def get_data(self):
             return self.__handle.get_data()
         
         def get_result(self):
+            if self.__state is not None:
+                return self.__result
             return self.__handle.get_result()
         
         def get_state(self):
+            if self.__state is not None:
+                return self.__state
             return self.__handle.get_state()
         
         def get_uuid(self):
             return self.__handle.get_uuid()
         
         def on_state_change(self, event_c : mt_events.EventConsumer, event_id):
-            self.__handle.on_state_change(event_c, event_id)
+            return self.__handle.on_state_change().bind(event_c, event_id)
 
-        def then(self, fn, pargs = [], kwargs = dict()):
+        def then(self, fn, pargs=None, kwargs=None):
             self.__handle.then(fn, pargs, kwargs)
+            return self
 
         def abort(self):
             self.__handle.abort()
 
     def __init__(self, out_stream : queue.Queue):
         self.__sent_transactions = dict()
+        self.__lock = threading.Lock()
         self.__recv_trans_queue = queue.Queue()
 
         self.__on_recv_trans = mt_events.Event()
@@ -182,8 +202,10 @@ class TransactionManager:
         self.__on_recv_trans.call()
 
     def __recv_ret(self, t_uuid : uuid.UUID, data: bytes):
-        out_d = self.__sent_transactions.pop(t_uuid)
-        out_d.finished(data)
+        with self.__lock:
+            out_d = self.__sent_transactions.pop(t_uuid, None)
+        if out_d is not None:
+            out_d.finished(data)
 
     def _send_ack(self, t_uuid : uuid.UUID):
         self.__out_stream.put(bytes([MAGIC_ACK_TRANS]) + t_uuid.bytes)
@@ -201,10 +223,10 @@ class TransactionManager:
         t = self.__OutgoingTransactionData(data, self)
         b = self.__get_bytes(t)
 
-        if self.__sent_transactions.get(t.get_uuid()) is not None:
-            raise Exception("Transaction with same UUID already exists?")
-
-        self.__sent_transactions[t.get_uuid()] = t
+        with self.__lock:
+            if t.get_uuid() in self.__sent_transactions:
+                raise RuntimeError("Transaction with same UUID already exists.")
+            self.__sent_transactions[t.get_uuid()] = t
 
         self.__out_stream.put(b)
         self.__on_send_data.call()
@@ -215,19 +237,27 @@ class TransactionManager:
 
         if sw == MAGIC_NEW_TRANS:
             self.__recv_trans(data[1:])
+            return
         
         t_uuid = uuid.UUID(bytes=data[1:17])
 
         if sw == MAGIC_ACK_TRANS:
-            self.__sent_transactions[t_uuid].receive_ack()
+            with self.__lock:
+                out_d = self.__sent_transactions.get(t_uuid)
+            if out_d is not None:
+                out_d.receive_ack()
         elif sw == MAGIC_NAK_TRANS:
-            self.__sent_transactions[t_uuid].receive_nak()
-            self.__sent_transactions.pop(t_uuid)
+            with self.__lock:
+                out_d = self.__sent_transactions.pop(t_uuid, None)
+            if out_d is not None:
+                out_d.receive_nak()
         elif sw == MAGIC_RET_TRANS:
             self.__recv_ret(t_uuid, data[17:])
 
     def abort(self, t_uuid : uuid.UUID):
-        out_d = self.__sent_transactions.pop(t_uuid, None)
+        # Local bookkeeping only; this does not cancel a remote operation.
+        with self.__lock:
+            self.__sent_transactions.pop(t_uuid, None)
 
     def get_incoming(self, block = True, timeout = 1.0) -> "TransactionManager.IncomingTransactionHandle":
         return self.__recv_trans_queue.get(block=block, timeout=timeout)

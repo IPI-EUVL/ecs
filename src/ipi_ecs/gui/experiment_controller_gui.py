@@ -6,6 +6,7 @@ import time
 import math
 import threading
 import uuid
+from collections.abc import Callable
 import mt_events
 import segment_bytes
 from queue import Empty, Queue
@@ -45,12 +46,16 @@ class ExperimentInterface:
         self.__current_reasons = None
         self.__automation_owner_name = None
         self.__run_tags: dict[str, str | int | float] = {}
+        self.__start_validator: Callable[[], None] | None = None
         self.__status_lock = threading.Lock()
 
         self.__status_kv = None
         self.__reasons_kv = None
         self.__settings_kv = None
         self.__automation_lease_kv = None
+        self.__start_experiment_event_sender = None
+        self.__start_tagged_experiment_event_sender = None
+        self.__stop_experiment_event_sender = None
 
         self.__stopped_run_queue = Queue()
 
@@ -166,7 +171,17 @@ class ExperimentInterface:
         encode_prepare_run_tags(tags)
         self.__run_tags = dict(tags)
 
+    def set_start_validator(self, validator: Callable[[], None] | None) -> None:
+        """Validate the caller's configuration before sending a prepare request.
+
+        A validator raises ValueError with a reason suitable for the operator.
+        Controller and provider checks remain authoritative.
+        """
+        self.__start_validator = validator
+
     def start_experiment(self):
+        if self.__start_validator is not None:
+            self.__start_validator()
         sender = (
             self.__start_tagged_experiment_event_sender
             if self.__run_tags
@@ -241,6 +256,7 @@ class ExperimentControllerGUI:
         self.__update_queue = Queue()
         self.__applied_settings = {}
         self.__settings_update_attempted_values = {}
+        self.__settings_applied_callback: Callable[[], None] | None = None
         
         #GUI setup 
         self.__initialize_component()
@@ -249,6 +265,7 @@ class ExperimentControllerGUI:
 
         self.__op_event_handle = None
         self.__op_transop_handle = None
+        self.__settings_write_error = None
         self.__current_op = None
         self.__settings_update_active = False
         self.__settings_update_total = 0
@@ -331,7 +348,7 @@ class ExperimentControllerGUI:
         while stop_flag.run():
             try:
                 time.sleep(0.01) # small sleep to prevent busy waiting
-                if self.__op_transop_handle is not None:
+                if self.__op_transop_handle is not None or self.__settings_write_error is not None:
                     continue
 
                 key, value_str = self.__update_queue.get(timeout=0.1)
@@ -409,6 +426,12 @@ class ExperimentControllerGUI:
                     self.__alert(f"Operation '{self.__current_op}' failed: {error_message}")
 
                 self.__op_transop_handle = None
+
+        if self.__settings_write_error is not None:
+            # Keep the worker parked on this key until Tk has accounted for
+            # the failure; callbacks and GUI state changes belong here.
+            self.__record_settings_update_result(self.__settings_write_error)
+            self.__settings_write_error = None
 
         stopped_run = self.__itf.get_stopped_run()
         if stopped_run is not None:
@@ -590,6 +613,10 @@ class ExperimentControllerGUI:
             self.__settings_update_active = False
             self.__current_op = None
             self.__settings_update_attempted_values = {}
+            callback = self.__settings_applied_callback
+            self.__settings_applied_callback = None
+            if not self.__settings_update_errors and callback is not None:
+                callback()
 
     def __update_gui_enabled(self):
         should_enable_controls = self.__op_event_handle is None and self.__op_transop_handle is None and not self.__settings_update_active
@@ -615,7 +642,7 @@ class ExperimentControllerGUI:
         for child in self.__data_frame.winfo_children():
             child.config(state=state)
 
-    def do_update_settings(self, settings: dict[str, str]):
+    def do_update_settings(self, settings: dict[str, str], on_applied: Callable[[], None] | None = None):
         if self.__settings_update_active:
             self.__create_settings_progress_dialog()
             return
@@ -625,6 +652,8 @@ class ExperimentControllerGUI:
             updates.append((k, v))
 
         if len(updates) == 0:
+            if on_applied is not None:
+                on_applied()
             return
 
         self.__settings_update_active = True
@@ -633,6 +662,7 @@ class ExperimentControllerGUI:
         self.__settings_update_errors = []
         self.__settings_update_active_key = None
         self.__settings_update_attempted_values = {k: v for k, v in updates}
+        self.__settings_applied_callback = on_applied
         self.__current_op = "Updating settings"
         self.__create_settings_progress_dialog()
 
@@ -642,11 +672,15 @@ class ExperimentControllerGUI:
     def __do_update_setting(self, key: str, value_str: str):
         print(f"Updating setting {key} to {value_str}")
         self.__settings_update_active_key = key
-        self.__op_transop_handle = self.__itf.set_kw(key, value_str, client.KVP_RET_HANDLE)
         self.__current_op = "Updating setting " + self.friendly_type_name(key)
+        try:
+            self.__op_transop_handle = self.__itf.set_kw(key, value_str, client.KVP_RET_HANDLE)
+        except IOError as exc:
+            self.__settings_write_error = str(exc) or "Settings write could not be sent."
+            return
 
         if self.__op_transop_handle is None:
-            self.__record_settings_update_result("Settings KV not available yet.")
+            self.__settings_write_error = "Settings KV not available yet."
 
     def handle_window(self):
         if self.__own_window and hasattr(self.root, "protocol"):
@@ -672,7 +706,15 @@ class ExperimentControllerGUI:
             if not start_anyway:
                 return"""
 
-        self.__op_event_handle = self.__itf.start_experiment()
+        try:
+            event_handle = self.__itf.start_experiment()
+        except (ValueError, IOError) as exc:
+            self.__alert(f"Cannot start experiment: {exc}")
+            return
+        if event_handle is None:
+            self.__alert("Start request could not be sent because the experiment controller is not connected.")
+            return
+        self.__op_event_handle = event_handle
         self.__current_op = "Starting"
 
     def __on_stop_experiment(self):

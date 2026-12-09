@@ -4,6 +4,7 @@ import multiprocessing
 import uuid
 
 from ipi_ecs.db.db_library import Library
+from ipi_ecs.dds import magics
 from ipi_ecs.subsystems.experiment_controller import ExperimentController, RunRecord, RunSettings, RunState
 from ipi_ecs.subsystems.run_events import STREAM_END_KIND, STREAM_START_KIND, RunEventStream, load_run_event_timeline, run_event_stream_id
 
@@ -31,6 +32,50 @@ class _EventHandle:
         self.error = value
 
 
+class _LifecycleHandle:
+    def __init__(self, states=None) -> None:
+        self.states = {} if states is None else states
+        self.event_state = magics.EVENT_PENDING
+        self.reason = None
+
+    def get_states(self):
+        return dict(self.states)
+
+    def get_event_state(self):
+        return self.event_state
+
+    def get_reason(self):
+        return self.reason
+
+
+class _SubsystemInfo:
+    def __init__(self, subsystem_uuid: uuid.UUID, name: str) -> None:
+        self._uuid = subsystem_uuid
+        self._name = name
+
+    def get_uuid(self) -> uuid.UUID:
+        return self._uuid
+
+    def get_name(self) -> str:
+        return self._name
+
+
+class _SubsystemHandle:
+    def __init__(self, subsystem_uuid: uuid.UUID, name: str) -> None:
+        self._info = _SubsystemInfo(subsystem_uuid, name)
+
+    def get_info(self) -> _SubsystemInfo:
+        return self._info
+
+
+class _SubsystemDirectory:
+    def __init__(self, subsystem_uuid: uuid.UUID, name: str) -> None:
+        self._handle = _SubsystemHandle(subsystem_uuid, name)
+
+    def get_all(self):
+        return ((self._handle, None),)
+
+
 def _controller(library: Library) -> ExperimentController:
     controller = ExperimentController.__new__(ExperimentController)
     controller.name = "Test Controller"
@@ -42,8 +87,11 @@ def _controller(library: Library) -> ExperimentController:
     controller._ExperimentController__pending_run_events = []
     controller._ExperimentController__pending_run_events_lock = multiprocessing.Lock()
     controller._ExperimentController__lifecycle_stream = None
+    controller._ExperimentController__last_lifecycle_blockers_fingerprint = None
     controller._ExperimentController__current_phase = ExperimentController.RUN_STATE_STOPPED
     controller._ExperimentController__expected_event_streams = {}
+    controller._ExperimentController__require_subsystems = {}
+    controller._ExperimentController__subsystem = None
     controller._ExperimentController__start_run_handle = None
     controller._ExperimentController__can_start_event_handle = None
     controller._ExperimentController__preinit_handle = None
@@ -145,6 +193,85 @@ def test_abort_records_stopped_outcome_without_a_stopping_phase(tmp_path) -> Non
     assert timeline.events[-1].kind == STREAM_END_KIND
     assert timeline.events[-1].payload["outcome"] == "ABORTED"
     assert len(stop_provider.calls) == 1
+
+
+def test_lifecycle_blocker_snapshots_record_changes_finality_and_timeout(tmp_path) -> None:
+    library = Library(str(tmp_path))
+    controller = _controller(library)
+    record = _record(controller, library)
+    required_uuid = uuid.uuid4()
+    optional_uuid = uuid.uuid4()
+    controller._ExperimentController__current_run = record.get_state()
+    controller._ExperimentController__run_record = record
+    controller._ExperimentController__require_subsystems = {required_uuid: "Required Laser"}
+    controller._ExperimentController__subsystem = _SubsystemDirectory(
+        optional_uuid,
+        "Optional Observer",
+    )
+    handle = _LifecycleHandle()
+    try:
+        controller._ExperimentController__start_lifecycle_stream()
+        controller._ExperimentController__set_run_phase(ExperimentController.RUN_STATE_CAN_START)
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=False)
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=False)
+
+        handle.event_state = magics.EVENT_IN_PROGRESS
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=False)
+        handle.states = {
+            required_uuid: (magics.EVENT_IN_PROGRESS, b"Warming"),
+            optional_uuid: (magics.EVENT_OK, b"Ready"),
+        }
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=False)
+        handle.states[required_uuid] = (magics.EVENT_OK, None)
+        handle.event_state = magics.EVENT_OK
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=True)
+
+        controller._ExperimentController__set_run_phase(ExperimentController.RUN_STATE_PREINIT)
+        handle.states = {required_uuid: (magics.EVENT_IN_PROGRESS, b"Waiting")}
+        controller._ExperimentController__record_lifecycle_blockers(handle, final=False)
+        controller._ExperimentController__record_lifecycle_blockers(
+            handle,
+            final=True,
+            timed_out=True,
+        )
+        events = [
+            event
+            for event in load_run_event_timeline(record.get_record()).events
+            if event.kind == ExperimentController.LIFECYCLE_BLOCKERS_KIND
+        ]
+    finally:
+        library.close()
+
+    assert len(events) == 6
+    initial = events[0].payload
+    assert initial["phase"] == "CAN_START"
+    assert initial["event_state"] == "pending"
+    assert initial["event_state_code"] == magics.EVENT_PENDING
+    assert initial["event_reason"] is None
+    assert initial["final"] is False
+    assert initial["timed_out"] is False
+    assert initial["subsystems"] == [
+        {
+            "subsystem_uuid": str(required_uuid),
+            "subsystem_name": "Required Laser",
+            "required": True,
+            "responded": False,
+            "state": "missing",
+            "state_code": None,
+            "reason": None,
+        }
+    ]
+    assert events[1].payload["event_state"] == "in_progress"
+    changed = {item["subsystem_uuid"]: item for item in events[2].payload["subsystems"]}
+    assert changed[str(required_uuid)]["state"] == "in_progress"
+    assert changed[str(required_uuid)]["reason"] == "Warming"
+    assert changed[str(optional_uuid)]["subsystem_name"] == "Optional Observer"
+    assert changed[str(optional_uuid)]["required"] is False
+    assert events[3].payload["event_state"] == "ok"
+    assert events[3].payload["final"] is True
+    assert events[-1].payload["phase"] == "PREINIT"
+    assert events[-1].payload["final"] is True
+    assert events[-1].payload["timed_out"] is True
 
 
 def test_external_events_validate_sender_and_persist_after_finalization(tmp_path) -> None:

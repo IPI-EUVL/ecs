@@ -1,6 +1,7 @@
 import argparse
 import ast
 import os
+import threading
 import time
 import uuid
 import tkinter as tk
@@ -67,6 +68,8 @@ def _decode_runtime_states_blob(data: bytes) -> dict[uuid.UUID, RuntimeState]:
 
 
 class LifecycleInterface:
+	_SNAPSHOT_TIMEOUT_S = 2.0
+
 	_PARSE_MODES = (
 		"Descriptor",
 		"String",
@@ -83,6 +86,7 @@ class LifecycleInterface:
 
 		self.__out_queue: Queue = Queue()
 		self.__cmd_queue: Queue = Queue()
+		self.__stopping = threading.Event()
 
 		self.__did_config = False
 		self.__client: client.DDSClient | None = None
@@ -106,7 +110,7 @@ class LifecycleInterface:
 		self.__client = client.DDSClient(c_uuid, ip=dds_ip)
 
 		def _on_ready():
-			if self.__did_config:
+			if self.__did_config or self.__stopping.is_set():
 				return
 
 			self.__did_config = True
@@ -125,6 +129,8 @@ class LifecycleInterface:
 		self.__daemon.start()
 
 	def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
+		if self.__stopping.is_set():
+			return
 		self.__subsystem_handle = handle
 
 		self.__start_event = handle.add_event_provider(b"start_subsystem")
@@ -138,20 +144,19 @@ class LifecycleInterface:
 		self.__event_providers[b"start_all_subsystems"] = self.__start_all_event
 		self.__event_providers[b"stop_all_subsystems"] = self.__stop_all_event
 
-		self.__emit_snapshot()
+		# Ready callbacks run on DDS's receive thread, which must stay free to
+		# receive the responses used when enriching the snapshot.
+		self.request_refresh()
 
 	def __await_awaiter(self, awaiter_handle, timeout_s: float = 2.0):
-		import mt_events
-
 		done = {"ok": False, "state": None, "reason": None, "value": None, "has_result": False}
-		consumer = mt_events.EventConsumer()
-		evt = mt_events.Event()
+		completed = threading.Event()
 
 		def _ok(value=None):
 			done["ok"] = True
 			done["value"] = value
 			done["has_result"] = True
-			evt.call()
+			completed.set()
 
 		def _err(*args, **kwargs):
 			done["ok"] = False
@@ -162,19 +167,17 @@ class LifecycleInterface:
 			if len(args) > 1 and done["reason"] is None:
 				done["reason"] = args[1]
 			done["has_result"] = True
-			evt.call()
+			completed.set()
 
 		awaiter_handle.then(_ok).catch(_err)
-		bound = evt.bind(consumer)
-
-		start = time.time()
-		while time.time() - start < timeout_s:
-			try:
-				e = consumer.get(timeout=0.1)
-				if e == bound and done["has_result"]:
-					return done
-			except Empty:
-				pass
+		deadline = time.monotonic() + max(0.0, timeout_s)
+		while not self.__stopping.is_set():
+			if completed.is_set():
+				return done
+			remaining = deadline - time.monotonic()
+			if remaining <= 0:
+				break
+			completed.wait(min(0.05, remaining))
 
 		return {"ok": False, "state": client.TRANSOP_STATE_REJ, "reason": "Timed out waiting for response.", "value": None, "has_result": False}
 
@@ -209,7 +212,7 @@ class LifecycleInterface:
 			return "WARN"
 		return "OK"
 
-	def __read_runtime_states(self, lm_remote: client._RemoteSubsystemHandle) -> dict[uuid.UUID, RuntimeState]:
+	def __read_runtime_states(self, lm_remote: client._RemoteSubsystemHandle, timeout_s: float) -> dict[uuid.UUID, RuntimeState]:
 		lm_info = lm_remote.get_info()
 		if lm_info is None:
 			return {}
@@ -233,7 +236,8 @@ class LifecycleInterface:
 		)
 		kv = self.__subsystem_handle.add_remote_kv(self.__lifecycle_manager_uuid, no_sub_desc)
 
-		data = kv.value
+		result = self.__await_awaiter(kv.try_get(), timeout_s=timeout_s)
+		data = result["value"] if result["ok"] else None
 
 		if data is None:
 			return {}
@@ -241,6 +245,7 @@ class LifecycleInterface:
 		return _decode_runtime_states_blob(data)
 
 	def __build_snapshot(self) -> dict:
+		deadline = time.monotonic() + self._SNAPSHOT_TIMEOUT_S
 		if self.__subsystem_handle is None:
 			return {
 				"rows": [],
@@ -259,24 +264,33 @@ class LifecycleInterface:
 
 		# Use get_subsystem() per subsystem for enrichment, while get_all() is the source list.
 		for remote, state_from_all in all_rows:
+			if self.__stopping.is_set():
+				break
 			base_info = remote.get_info()
 			s_uuid = base_info.get_uuid()
 
 			info = base_info
 			state = state_from_all
 
-			h = self.__subsystem_handle.get_subsystem(s_uuid, client.KVP_RET_HANDLE)
+			h = None
+			if time.monotonic() < deadline:
+				h = self.__subsystem_handle.get_subsystem(s_uuid, client.KVP_RET_HANDLE)
 			if h is not None:
-				start = time.time()
-				while not self.__handle_done(h) and time.time() - start < 1.0:
-					time.sleep(0.01)
+				row_deadline = min(deadline, time.monotonic() + 1.0)
+				while not self.__handle_done(h) and time.monotonic() < row_deadline:
+					if self.__stopping.wait(0.01):
+						break
+				if self.__stopping.is_set():
+					break
 				if self.__handle_done(h) and h.get_state() == client.TRANSOP_STATE_OK and h.get_value() is not None:
 					remote = h.get_value()
 					info = remote.get_info()
 
-					status_wait = self.__await_awaiter(remote.get_status(), timeout_s=1.0)
-					if status_wait["ok"] and status_wait["value"] is not None:
-						state = status_wait["value"]
+					remaining = deadline - time.monotonic()
+					if remaining > 0:
+						status_wait = self.__await_awaiter(remote.get_status(), timeout_s=min(1.0, remaining))
+						if status_wait["ok"] and status_wait["value"] is not None:
+							state = status_wait["value"]
 
 			if s_uuid == self.__lifecycle_manager_uuid:
 				lm_present = True
@@ -304,8 +318,9 @@ class LifecycleInterface:
 			by_uuid[s_uuid] = row
 
 		runtime_states = {}
-		if lm_remote is not None:
-			runtime_states = self.__read_runtime_states(lm_remote)
+		remaining = deadline - time.monotonic()
+		if lm_remote is not None and remaining > 0 and not self.__stopping.is_set():
+			runtime_states = self.__read_runtime_states(lm_remote, timeout_s=remaining)
 
 		for s_uuid, runtime_state in runtime_states.items():
 			row = by_uuid.get(s_uuid)
@@ -337,8 +352,16 @@ class LifecycleInterface:
 		}
 
 	def __emit_snapshot(self):
-		snap = self.__build_snapshot()
-		self.__out_queue.put(("snapshot", snap))
+		if self.__stopping.is_set():
+			return
+		try:
+			snap = self.__build_snapshot()
+		except IOError as exc:
+			if not self.__stopping.is_set():
+				self.__out_queue.put(("error", str(exc)))
+			return
+		if not self.__stopping.is_set():
+			self.__out_queue.put(("snapshot", snap))
 
 	def __queue_op(self, action: str, s_uuid: uuid.UUID | None):
 		if self.__subsystem_handle is None:
@@ -618,6 +641,8 @@ class LifecycleInterface:
 		self.__out_queue.put(("event_started", target_uuid, name))
 
 	def __handle_cmd(self, cmd):
+		if self.__stopping.is_set():
+			return
 		kind = cmd[0]
 
 		if kind == "refresh":
@@ -645,13 +670,19 @@ class LifecycleInterface:
 			return
 
 	def __thread(self, stop_flag: daemon.StopFlag):
-		while stop_flag.run():
+		while stop_flag.run() and not self.__stopping.is_set():
 			try:
-				while True:
+				while stop_flag.run() and not self.__stopping.is_set():
 					cmd = self.__cmd_queue.get_nowait()
 					self.__handle_cmd(cmd)
 			except Empty:
 				pass
+			except IOError as exc:
+				if not self.__stopping.is_set():
+					self.__out_queue.put(("error", str(exc)))
+
+			if self.__stopping.is_set():
+				break
 
 			self.__check_pending_ops()
 
@@ -667,7 +698,8 @@ class LifecycleInterface:
 				pass
 
 	def request_refresh(self):
-		self.__cmd_queue.put(("refresh",))
+		if not self.__stopping.is_set():
+			self.__cmd_queue.put(("refresh",))
 
 	def request_operation(self, action: str, s_uuid: uuid.UUID | None):
 		self.__cmd_queue.put(("operate", action, s_uuid))
@@ -691,9 +723,12 @@ class LifecycleInterface:
 		return msgs
 
 	def close(self):
+		if self.__stopping.is_set():
+			return
+		self.__stopping.set()
+		self.__daemon.stop()
 		if self.__client is not None:
 			self.__client.close()
-		self.__daemon.stop()
 
 
 class LifecycleGUI:

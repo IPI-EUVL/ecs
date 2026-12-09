@@ -153,6 +153,7 @@ def test_read_only_library_rejects_mutation_and_preserves_files(tmp_path: Path) 
         lambda: loaded.set_name("Changed"),
         lambda: loaded.set_desc("Changed"),
         lambda: loaded.set_tag("new", "value"),
+        lambda: loaded.update_tags({"new": "value"}, remove=("experiment",)),
         lambda: loaded.add_tag("new"),
         lambda: loaded.remove_tag("experiment"),
         lambda: loaded.resource("payload.txt", "data", "w"),
@@ -263,6 +264,89 @@ def test_tag_writes_merge_changes_from_stale_entry_instances(tmp_path: Path) -> 
 
     analysis_library.close()
     controller_library.close()
+
+
+def test_update_tags_commits_one_patch_and_preserves_unrelated_concurrent_tags(tmp_path: Path) -> None:
+    controller_library = db_library.Library(str(tmp_path))
+    controller_entry = controller_library.create_entry("Run", "Fixture")
+    controller_entry.update_tags(
+        {
+            "experiment": "exposure",
+            "status": "RUNNING",
+            "active_dose_analysis": "old-analysis",
+        }
+    )
+
+    analysis_library = db_library.Library(str(tmp_path))
+    analysis_entry = analysis_library.read_entry(controller_entry.get_uuid())
+    controller_entry.set_tag("operator_note", "preserve me")
+
+    analysis_entry.update_tags(
+        {
+            "dose": 12.5,
+            "active_dose_analysis": "new-analysis",
+        },
+        remove=("status",),
+    )
+
+    tags = controller_library.read_entry(controller_entry.get_uuid()).get_tags()
+    assert tags == {
+        "experiment": "exposure",
+        "operator_note": "preserve me",
+        "dose": "12.5",
+        "active_dose_analysis": "new-analysis",
+    }
+
+    analysis_library.close()
+    controller_library.close()
+
+
+def test_update_tags_rolls_back_database_and_entry_after_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = db_library.Library(str(tmp_path))
+    entry = library.create_entry("Run", "Fixture")
+    entry.update_tags({"keep": "original", "remove": "still present"})
+    original_write = db_library.Library._Library__write_tag_to_db
+    writes = 0
+
+    def fail_during_patch(self, entry_uuid, key, value):
+        nonlocal writes
+        original_write(self, entry_uuid, key, value)
+        writes += 1
+        if writes == 1:
+            raise RuntimeError("forced tag write failure")
+
+    monkeypatch.setattr(db_library.Library, "_Library__write_tag_to_db", fail_during_patch)
+
+    with pytest.raises(RuntimeError, match="forced tag write failure"):
+        entry.update_tags(
+            {"keep": "changed", "new": "not persisted"},
+            remove=("remove",),
+        )
+
+    assert entry.get_tags() == {"keep": "original", "remove": "still present"}
+    assert library.read_entry(entry.get_uuid()).get_tags() == {
+        "keep": "original",
+        "remove": "still present",
+    }
+    library.close()
+
+
+def test_update_tags_validates_the_entire_patch_before_mutating(tmp_path: Path) -> None:
+    library = db_library.Library(str(tmp_path))
+    entry = library.create_entry("Run", "Fixture")
+    entry.set_tag("keep", "original")
+
+    with pytest.raises(TypeError, match="text or floats"):
+        entry.update_tags({"valid": "value", "invalid": 1})
+    with pytest.raises(ValueError, match="changed and removed"):
+        entry.update_tags({"keep": "changed"}, remove=("keep",))
+
+    assert entry.get_tags() == {"keep": "original"}
+    assert library.read_entry(entry.get_uuid()).get_tags() == {"keep": "original"}
+    library.close()
 
 
 def test_overlapping_processes_preserve_distinct_resource_registrations(tmp_path: Path) -> None:
