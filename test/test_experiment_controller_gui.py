@@ -1,6 +1,7 @@
 import json
 import threading
 import tkinter as tk
+import uuid
 from queue import Queue
 from types import SimpleNamespace
 
@@ -10,6 +11,27 @@ import pytest
 from ipi_ecs.dds import magics
 from ipi_ecs.gui.experiment_controller_gui import ExperimentControllerGUI, ExperimentInterface
 from ipi_ecs.subsystems.experiment_controller import ExperimentController, decode_prepare_run_tags
+
+
+@pytest.mark.parametrize("options, expected_dds, expected_logger", [
+    ({}, ("127.0.0.1", 11750), ("127.0.0.1", 11751)),
+    ({"dds_ip": "chamber.example"}, ("chamber.example", 11750), ("chamber.example", 11751)),
+    ({"dds_ip": "chamber.example", "dds_port": 11850, "logger_ip": "logs.example", "logger_port": 11851},
+     ("chamber.example", 11850), ("logs.example", 11851)),
+])
+def test_experiment_interface_uses_explicit_remote_endpoints(monkeypatch, options, expected_dds, expected_logger):
+    from ipi_ecs.gui import experiment_controller_gui as module
+
+    connections = []
+    dds_calls = []
+    socket = SimpleNamespace(connect=connections.append, start=lambda: None)
+    peer = SimpleNamespace(when_ready=lambda: SimpleNamespace(then=lambda callback: None))
+    monkeypatch.setattr(module, "TCPClientSocket", lambda: socket)
+    monkeypatch.setattr(module, "LogClient", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(module.client, "DDSClient", lambda *args, **kwargs: dds_calls.append(kwargs) or peer)
+    ExperimentInterface("exposure", uuid.uuid4(), **options)
+    assert connections == [expected_logger]
+    assert (dds_calls[0]["ip"], dds_calls[0]["port"]) == expected_dds
 
 
 class _Widget:

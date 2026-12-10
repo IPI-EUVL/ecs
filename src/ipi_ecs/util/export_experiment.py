@@ -5,8 +5,6 @@ import shutil
 
 from ipi_ecs.subsystems.experiment_controller import ExperimentReader, RunRecord, RunState
 
-DATA_PATH = os.path.join(os.environ["EUVL_PATH"], "datasets")
-
 def export_experiment_data(experiment_uuid: uuid.UUID, output_dir: str, experiment_reader: ExperimentReader, overwrite: bool) -> None:
     record = experiment_reader.locate_run_by_uuid(experiment_uuid)
     entry = record.get_record()
@@ -38,12 +36,19 @@ def main():
     parser = argparse.ArgumentParser(description="Export data for a given experiment UUID.")
     parser.add_argument("experiment_uuid", type=str, help="UUID of the experiment to export data for.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output directory.")
+    parser.add_argument("--data-path", help="Experiment library directory; defaults to EUVL_PATH/datasets.")
     args = parser.parse_args()
 
-    experiment_reader = ExperimentReader(DATA_PATH, "exposure")
+    data_path = args.data_path
+    if data_path is None:
+        root = os.environ.get("EUVL_PATH")
+        if not root:
+            parser.error("Provide --data-path or set EUVL_PATH.")
+        data_path = os.path.join(root, "datasets")
+    experiment_reader = ExperimentReader(data_path, "exposure")
 
     print(f"Exporting data for experiment UUID: {args.experiment_uuid}")
-    print(f"Using path: {DATA_PATH}")
+    print(f"Using path: {data_path}")
 
     export_experiment_data(uuid.UUID(args.experiment_uuid), os.getcwd(), experiment_reader, args.overwrite)
 

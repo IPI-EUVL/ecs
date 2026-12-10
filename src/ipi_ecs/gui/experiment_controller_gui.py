@@ -23,7 +23,9 @@ from ipi_ecs.subsystems.experiment_controller import (
 )
 
 class ExperimentInterface:
-    def __init__(self, exp_type: str, ctl_uuid: uuid.UUID, exp_settings_type = RunSettings):
+    def __init__(self, exp_type: str, ctl_uuid: uuid.UUID, exp_settings_type = RunSettings,
+                 *, dds_ip: str = "127.0.0.1", dds_port: int = 11750,
+                 logger_ip: str | None = None, logger_port: int = 11751):
         self.exp_type = exp_type
         self.ctl_uuid = ctl_uuid
         self.exp_settings_type = exp_settings_type
@@ -33,7 +35,7 @@ class ExperimentInterface:
 
         self.__logger_sock = TCPClientSocket()
 
-        self.__logger_sock.connect(("127.0.0.1", 11751))
+        self.__logger_sock.connect((dds_ip if logger_ip is None else logger_ip, logger_port))
         self.__logger_sock.start()
 
         self.__logger = LogClient(self.__logger_sock, origin_uuid=c_uuid)
@@ -69,7 +71,7 @@ class ExperimentInterface:
             self.__on_got_subsystem(sh)
 
         #print("Registering subsystem...")
-        self.__client = client.DDSClient(c_uuid, logger=self.__logger)
+        self.__client = client.DDSClient(c_uuid, logger=self.__logger, ip=dds_ip, port=dds_port)
         self.__client.when_ready().then(_on_ready)
 
     def __on_got_subsystem(self, handle: client._RegisteredSubsystemHandle):
